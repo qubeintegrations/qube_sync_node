@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-11-28
 
 For QuBe Sync's new workflow webhook shape, request webhooks that may have been applied or come
 without their qbXML, and connections switched to another company file. One read changes:
