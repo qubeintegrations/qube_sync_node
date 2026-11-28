@@ -956,7 +956,10 @@ company file change throws `LinkBeingChecked` or `LinkNeedsReview`
   answer's body, and its status), and the error thrown; start again. Not a 409, the reference in use by a call still in
   flight (the other click of a double click): that start may land, so the run stays `starting`.
   A start refused because the connection is standard (422 `realtime_required`) throws
-  `RealtimeRequired`, whose message is QuBe Sync's, saying how to upgrade it.
+  `RealtimeRequired`, whose message is QuBe Sync's, saying how to upgrade it, and keeps the run as
+  `realtime_required` (not ended, with `error` `{ code, detail }`), rather than failing it: once
+  the connection is upgraded, `run.retryStart()`, "Try sending again" or starting again sends it
+  with the same Idempotency-Key, since QuBe Sync stored nothing for that refusal.
 - **No answer** (a timeout, a 5xx, a dropped connection): the run may have started. The row stays
   `starting`, with its reference and input, and the error is thrown. Send it again with
   `await run.retryStart()` (or `CreateInvoice.retryStart(run)`), never with a new `start`: a new
@@ -969,9 +972,10 @@ moves it to that run's `createdAt`, never back, in `qube_sync_marks`, so it outl
 
 `retryStart` resends the same reference as the `Idempotency-Key`, with the same workflow, input
 and webhook URL: QuBe Sync answers a repeat of a start it took with the run that start made, and
-starts nothing. It returns a run that already has its `qubeRunId` as it is, and refuses one that
-`failed`. A refusal marks the run `failed` as `start`'s does, and one for a standard connection
-throws `RealtimeRequired`.
+starts nothing. It returns a run that already has its `qubeRunId` as it is, sends a
+`realtime_required` one again (throwing `RealtimeRequired` first while the connection is known to
+be standard), and refuses one that `failed`. A refusal marks the run `failed` as `start`'s does,
+and one for a standard connection keeps it `realtime_required` and throws `RealtimeRequired`.
 
 Each event is applied under the run row's lock (`withRunLock`): one whose reference isn't the
 run's, or whose `connection_id` isn't its connection's, is skipped and logged; a notification is
@@ -1106,9 +1110,10 @@ says why (`.qube-run-stall`: QuickBooks isn't checking in, or is closed) and off
 since the cause is known; the element gets `qube-connection-stalled` and `data-qube-stall`. Two
 buttons post back through `questions()`:
 
-- a start unconfirmed for a minute (`status.unconfirmed`) gets "Try sending again"
-  (`.qube-retry-start`), posting to `qube/runs/:id/retry_start`, which resends it with the same
-  reference;
+- a start unconfirmed for a minute (`status.unconfirmed`), or one QuBe Sync refused because the
+  connection is standard (state `realtime_required`, which reads as `failed` and says why), gets
+  "Try sending again" (`.qube-retry-start`), posting to `qube/runs/:id/retry_start`, which resends
+  it with the same reference once the connection is upgraded;
 - a run that looks stuck (`run.looksStuck()`: QuBe Sync confirmed it, it hasn't ended, nothing has
   been heard for 10 minutes (`Run.QUIET_AFTER_SECONDS`), and it's running or waiting on a question
   this app never received) says "No update from QuickBooks for a while." (`.qube-run-quiet`) and
@@ -1124,34 +1129,77 @@ when there's nothing to show, escape every value, and use `qube-` classes; `moun
 `questions()` is mounted. Neither writes an inline script: the search boxes and rows fields need the
 behaviour script (`renderAssets`). A fixed list (a field's `enum`) shows as a select.
 
-Choices show by kind. A pick (an item of a `choose` list: an id ending `:<n>`, no fields) is a quiet
-option row ending in "Use this one"; with no picks, a plain choice before the first form is one too
-(a name clash's "Use the existing record"). Each form choice (one with fields) is its own section,
-"or" between it and what comes before, its submit the one filled button (only the first form's;
-later ones are secondary). The exits (none of these, cancel) sit in a row below, cancel as a ghost.
-A question with neither picks nor forms keeps its choices in one row, the first primary. So a screen
-never has more than one filled button. A choice's words ("None of these", "Use this one") are the
-prompt's own, as QuBe Sync sent them.
+Choices show by the `role` QuBe Sync sends with each (`pick`, `search`, `decline`, `cancel`,
+`answer`; one the kit doesn't know reads as `answer`), as qube_rails 0.3.0 shows them:
+
+- **Offered records** (`pick`) are option rows with no heading (the question's message says what
+  they are). Each ends in its own "Use this one" (or the choice's `action`) button, the row's only
+  click target, described by the record's name (`aria-describedby`). Without a decline the first is
+  the screen's primary action; beside a decline every record and the decline weigh the same.
+- **A decline** that says what it is as a row (a choice's `title`, `action`, `lines` and `facts`,
+  in place of `detail`: resolve's "Riverbend · new customer in QuickBooks · Add as new") is a row
+  among the records; any other ("None of these") is a button just under them
+  (`.qube-choice-alongside`).
+- **A search beside offered records** is its box alone under them (`.qube-search-inline`, "Search
+  QuickBooks…", never required), hidden until the behaviour script runs. Picking a match answers
+  nothing: the match shows as a row like the offered ones (a hidden slot the script fills,
+  `PickedView`), and the box empties for another search. A search that finds nothing makes the
+  decline the main action. With nothing offered, a search is a section of its own whose submit
+  waits for a pick.
+- **A name clash** leads with the existing record's row (QuickBooks' name, its lines, and facts such
+  as Company, Balance, Added) and "Use existing" as the main action; adding it under another name
+  waits behind "or add it under another name…" (a `<details>`, `.qube-choice-disclosure`), whose
+  submit is the main action once opened. A refusal of its answer opens it.
+- **Forms** (choices with fields) are a section each, "or" between. Each ends in one button row
+  (`.qube-choice-actions`): cancel at the start as a ghost, the submit at the end. When a question
+  has one form, no picks and no exit with a description, its exits join that row and submit their
+  own hidden forms through the `form` attribute, so it works without the script. Otherwise the exits
+  have a footer row: cancel at the start, the rest at the end.
+- A question with neither picks nor forms keeps its choices in one row, the first primary. Without
+  roles (an older QuBe Sync), choices show by their shape: an id ending `:<n>` is a pick, one with
+  fields a form, the rest exits.
+
+A field that isn't required says "(optional)" after its label (a checkbox doesn't); a select starts
+on "Choose…". No submit is disabled: the browser's own validation says what's missing.
 
 A rows field (`add_transaction`'s one question for every record QuickBooks doesn't have) shows as a
 block per record, never a table: the record's name, its choice (an enum column of up to three
 options, such as create or use, as a segmented control), then only the fields its answers so far
 call for (each column shown while its `when` holds), a search per record column sent with the row
-(`search(url, { field: "records.list_id", q, row })`). "Set all to:" sets that choice on every
-record, and "Use for all N" under a filled search or select copies it to the other records that ask
-it and are still empty. Its inputs are named `data[<field>][<row key>][<column>]`, and its answer is
-`{ records: { <row key>: { <column>: value } } }`.
+(`search(url, { field: "records.list_id", q, row })`). A column's `default` starts chosen. With two
+records or more the script asks one at a time: "1 of 3", Back and Next in the form's button row,
+the submit on the last record only, every record still in the one form. "Set all to:" sets that
+choice on every record, and "Use for the other record too" / "Use for the other N records too"
+under a filled search or select copies it to the other records that ask it and are still empty,
+then says so. A rows field needs the script: it and its submit are hidden until it runs, with a
+`<noscript>` line saying so. Its inputs are named `data[<field>][<row key>][<column>]`, and its
+answer is `{ records: { <row key>: { <column>: value } } }`, a checkbox column `true` or `false`.
+
+A search box focused empty lists the first records of its list (QuBe Sync's search with `q` empty);
+one letter asks nothing.
 
 When an answer, a retry or a redelivery can't go through, the route redirects back with a message.
 `takeError(req, res)` (`qubesync/express`) reads it once: from `req.flash` when your app has
 connect-flash, else the session when it has one, else a short-lived `qube_error` cookie (HttpOnly,
-SameSite=Lax, a minute). Pass it as `error` to one of `renderRunStatus` or `renderQuestion`, which
-shows it as `<p class="qube-error" role="alert">`. Without Express, the kit's functions resolve to
-`{ status: 303, error }` for these; keep the message your own way and show it once.
+SameSite=Lax, a minute). Pass it as `error` to one of `renderRunStatus` or `renderQuestion`; the run
+status shows it under its summary, as `<p class="qube-error" role="alert">`. Without Express, the
+kit's functions resolve to `{ status: 303, error }` for these; keep the message your own way and show
+it once.
+
+A refused answer (QuBe Sync's 422) goes back to its question with what was typed: `answerQuestion`
+resolves to `{ status: 303, error, refusal }`, `refusal` being `{ token, choice, message, values }`
+(the choice's text, number, checkbox and select fields; none kept over 1,000 characters in all).
+`takeRefusal(req, res)` reads it once, from the same places as `takeError` (a `qube_refusal`
+cookie). Pass it as `renderQuestion(status, { refusal })`: the question shows its message, and the
+refused choice's fields come back filled, `aria-invalid` and described by it. A refusal for another
+question is ignored.
 
 An answer QuBe Sync takes puts the run back to `running` at once (`operation.answered(token, {
 taken: true })`), so its status reads `sending`, not `needs_answer`, until the run's next webhook,
-which waits on the Web Connector's next poll. A question that changed leaves the state alone.
+which waits on the Web Connector's next poll. A cancel reads "Cancelling…" (state `cancelling`, the
+kit's own) until then. When QuBe Sync says the question was already answered or asked again (a 409,
+or a 400 such as `not_awaiting_input`), the run reads as running too, and the page says so
+(`MOVED_ON`): "If QuickBooks needs anything else, it will ask here."
 
 The page doesn't update itself when the run's next event comes, or when its connection stalls or
 resumes: Node has no standard push to the page (qube_rails uses Turbo's page refreshes), so the user
@@ -1174,8 +1222,11 @@ the package's files `qubesync/kit/question.js` and `qubesync/kit/qubesync.css`
 nothing of ours styles your page. The script is a file, not an inline script, so it needs no nonce
 under a `script-src 'self'` policy; pass one if your policy keys on nonces.
 
-Every rule in `qubesync.css` is inside `:where()`, so it has no specificity and any rule of yours
-wins. It has no reset and no global styles. Theme it with CSS variables on `:root` or any element
+Every rule in `qubesync.css` is inside `:where()`, so it has no specificity, and the whole sheet
+sits in the `components` cascade layer (after declaring `@layer theme, base, components,
+utilities;`), so Tailwind v4's utilities and any unlayered CSS of yours win, while Tailwind v4's
+preflight (`@layer base`) doesn't strip its look. Tailwind v3's preflight is unlayered and does
+reset borders, button backgrounds and paddings: give those pieces classes, or use v4. It has no reset and no global styles. Theme it with CSS variables on `:root` or any element
 around the screens:
 
 ```css
@@ -1225,16 +1276,16 @@ configure({ uiClasses: { button: "rounded bg-indigo-600 px-3 py-1.5 text-white",
 | `question` | the question's `<section>` |
 | `message`, `details` | its sentence, its label/value table |
 | `choice` | each choice's `<form>` |
-| `button`, `button_secondary`, `button_ghost` | the one primary button (a form choice's submit, or a plain question's first choice; the retry button), the secondary ones (other exits, later forms, redeliver, "Set all to" options), and cancel (`button_ghost`, else `button_secondary`) |
-| `picks`, `pick`, `pick_detail`, `pick_action` | the picks' list, each pick's option-row button (never `button`), its detail, its "Use this one" |
-| `choice_footer`, `choice_divider` | the exits' row; the "or" between picks and a form |
+| `button`, `button_secondary`, `button_ghost` | the one primary button (the first offered record's or a form's submit, or a plain question's first choice; the retry button), the secondary ones (other records, exits, later forms, redeliver, "Set all to" options), and cancel and the disclosure's summary (`button_ghost`; without it, no host class: the kit's quiet look) |
+| `picks`, `pick`, `pick_detail`, `pick_action` | the picks' list, each pick's row (a `div` with its own button for an offered record, else a button whole), its detail and lines, its "Use this one" (an offered record's takes its `button`/`button_secondary` piece instead) |
+| `choice_actions`, `choice_footer`, `choice_divider` | a form's button row; the exits' row; the "or" between forms |
 | `choice_detail`, `choice_description` | a choice's detail (in its button) and description |
 | `field`, `label` | a field's wrapper and its label (and the rows field's) |
 | `input`, `select`, `checkbox` | text, number and search inputs; selects; checkboxes |
 | `search`, `search_results`, `search_result` | a search box's wrapper, its matches' container, each match (made by the script) |
 | `rows`, `row`, `row_header`, `row_fields` | a rows field's list of records, each record, its name, its fields' grid |
 | `segmented`, `segment` | a record's choice as a segmented control, each option |
-| `use_for_all` | the "Use for all N" button under a field |
+| `use_for_all` | the "Use for the other records too" button under a field |
 | `status`, `summary`, `reason`, `detail` | the run status, its few words, why, what to do |
 | `stall` | why it waits on a stalled connection |
 | `error` | a one-shot error |
@@ -1266,16 +1317,19 @@ configure({
 | `question` | `QuestionView` | the section: error, message, details, choices |
 | `message`, `details` | `QuestionView` | the sentence; the label/value rows |
 | `picks`, `pick` | `QuestionView`; `ChoiceView` (`ctx.question`) | the picks' list; one pick, a form posting `choice` |
-| `choice` | `ChoiceView` (`ctx.question`) | a form or exit choice: a form posting `choice` and `data[...]` with your CSRF token (`ctx.csrf`) |
-| `footer` | `QuestionView` | the exits' row |
+| `choice` | `ChoiceView` (`ctx.question`, `ctx.exits`, `ctx.detached`) | a form or exit choice: a form posting `choice` and `data[...]` with your CSRF token (`ctx.csrf`), ending in its button row with `ctx.exits`' buttons; `ctx.detached`, the hidden form alone |
+| `submit`, `exit_button` | `ChoiceView` | a choice's own submit; an exit's button in a form's row (`form=` its own form) |
+| `disclosure` | `ChoiceView` (`ctx.question`) | a form behind "or <its label>…" (a name clash's rename) |
+| `inline_search` | `ChoiceView` (`ctx.question`) | a search's box alone under offered records |
+| `footer` | `QuestionView` | the exits' row: cancel at the start, the rest at the end |
 | `field` | `FieldView` (`ctx.control`, the control's HTML) | a field's wrapper and label around its control |
 | `fields/text`, `fields/number`, `fields/boolean`, `fields/select`, `fields/search`, `fields/rows` | `FieldView` | one field, by `field.type` (`field.piece`) |
 | `rows/row` | `RowView` (`ctx.rows`, its `RowsView`) | one record: its name, its choice, its fields |
 | `rows/cell` | `CellView` | one field of a record (shown while its `when` holds), or what it already has |
 | `rows/segmented` | `FieldView` | a short enum as a segmented control (radios posted as `field.inputName`) |
-| `run_status/status` | `RunStatusView` | the error, then the status: summary, reason and detail, stall, buttons |
+| `run_status/status` | `RunStatusView` | the status: summary, the error, headline, reason and detail, stall, buttons (only the error before it's sent) |
 | `run_status/summary`, `run_status/detail`, `run_status/stall`, `run_status/retry`, `run_status/redeliver` | `RunStatusView` | each part (`run_status/stall` while its connection is stalled) |
-| `error` | the message (a string, or `null` for nothing) | a one-shot error |
+| `error` | the message (a string, or `null` for nothing; `ctx.id`, its id) | a one-shot error |
 
 `ctx` has `render(name, view, locals)` (another piece, yours where you've replaced it), `classes(piece,
 ...base)` (the base classes, then your `uiClasses`' for that piece), `t(key, vars)` (the words for a
@@ -1291,20 +1345,28 @@ configure({ pieces: { message: (view, ctx) => `<div class="card-header">${PIECES
 The view-models are plain objects (`kit/views.js`); their fields are the contract, kept stable across
 versions, and named as qube_rails' in camelCase:
 
-- `QuestionView`: `picks`, `forms`, `exits`, `plain` (see the choices above), `message`, `details` (each
-  `label`, `value`), `choices`, `token`, `actionUrl`, `searchUrl`, `error` (QuBe Sync's refusal, or
-  null), `prompt` (as QuBe Sync sent it). `QuestionView.fromRun(run, { urls, error })`.
-- `ChoiceView`: `id`, `label`, `detail`, `description`, `fields`, `index`, `actionUrl`, `secondary`
-  (cancel), `kind` (`"pick"`, `"form"` or `"exit"`), `style` (its button's: `"primary"`,
-  `"secondary"`, `"ghost"`, or null for a pick) and `buttonPiece` (its `uiClasses` piece).
+- `QuestionView`: `picks`, `searches`, `alongside`, `forms`, `disclosed`, `exits`, `plain`,
+  `joinedForm` (see the choices above), `offeredCount`, `roles`, `matches`, `message`, `details` (each
+  `label`, `value`), `choices`, `token`, `actionUrl`, `searchUrl`, `error` (a message, or the
+  refusal's), `refusedChoice`, `refusedValues`, `errorId`, `prompt` (as QuBe Sync sent it),
+  `divided(choice, n)`, `midSentence(label)`, `uiText(key, vars)`.
+  `QuestionView.fromRun(run, { urls, error, refusal })`.
+- `ChoiceView`: `id`, `role`, `label`, `title`, `action`, `lines`, `facts` (each `label`, `value`),
+  `detail`, `detailParts(text)`, `description`, `fields`, `index`, `actionUrl`, `cancel` (and
+  `secondary`, the same), `kind` (`"pick"`, `"form"` or `"exit"`), `style` (its button's:
+  `"primary"`, `"secondary"`, `"ghost"`, or null for a pick without a button of its own),
+  `buttonPiece` (its `uiClasses` piece), `formId`, `labelId`, `hasRows`, `waitsForPick`, `row`,
+  `refused`, `data` and `slot`. A `PickedView` (a search box's picked match's slot) is one.
 - `FieldView`: `name`, `inputName` (post your value under it), `domId`, `type` (`text`, `number`,
   `boolean`, `select`, `search` or `rows`), `label`, `required`, `options` (a select's, each `value` and
   `label`), `kind` (a search's record kind), `searchUrl`, `searchField`, `rowKey`, `when`, `rows` (a
-  `RowsView`), `context` (`"choice"` or `"cell"`), `disabled`, `piece`, `labelled`, `cell` (a rows
-  field's), `data` (its `data-*` attributes) and `segmented` (a cell's enum of up to three options).
+  `RowsView`), `context` (`"choice"` or `"cell"`), `disabled`, `value` (a column's default, or what a
+  refused answer had), `errorId`, `invalid`, `ariaInvalid`, `inline`, `placeholder`, `optional`,
+  `piece`, `labelled`, `cell` (a rows field's), `data` (its `data-*` attributes) and `segmented` (a
+  cell's enum of up to three options).
 - `RowsView`: `name`, `label`, `inputName`, `searchUrl`, `columns` (FieldViews), `rows`, `setAll`
-  (the column "Set all to:" sets, or null). `RowView`: `key`, `label`, `detail`, `values`,
-  `valuesJson`, `index`, `cells` (the columns it asks or already has a value for), `segmentedCells`,
+  (the column "Set all to:" sets, or null), `uiText(key, vars)`. `RowView`: `key`, `label`, `detail`,
+  `values`, `defaults`, `valuesJson`, `index`, `cells` (the columns it asks or already has a value for), `segmentedCells`,
   `fieldCells`. `CellView`: `column`, `label`, `field` (null for a value the row already has),
   `preset` (that value, read-only), `when`, `whenJson`, `shown`, `hidden`, `required` (the column's;
   a hidden field isn't required until shown), `segmented`.
@@ -1313,7 +1375,7 @@ versions, and named as qube_rails' in camelCase:
   it failed or was cancelled, a sentence), `detail`, `quietText`, `retryUrl` and `redeliverUrl` (null
   when the button doesn't apply; post to them), `error`, `stall` (the stalled connection's reason, such
   as `"not_checking_in"` or `"quickbooks_unavailable"`, while a sending status waits on it; else null),
-  `stallText`, `visible`, `cssClass`. `RunStatusView.fromSync(sync, { urls, error, connection, now })`.
+  `stallText`, `headline`, `withErrors`, `visible`, `cssClass`. `RunStatusView.fromSync(sync, { urls, error, connection, now })`.
 
 A piece of yours posts its value as `field.inputName`, so the route reads it as it reads ours: a
 checkbox `"true"`, a number as typed, a rows cell `data[<field>][<row key>][<column>]`.
@@ -1382,6 +1444,7 @@ configure({
 | `status.starting` | Sending to QuickBooks | the status, just started |
 | `status.unconfirmed` | Still waiting for QuickBooks | the status, a start unconfirmed for a minute |
 | `status.running` | Syncing with QuickBooks | the status, running |
+| `status.cancelling` | Cancelling… | the status after a cancel is taken, until the run's next event |
 | `status.quiet` | No update from QuickBooks for a while. | above the redeliver button |
 | `status.check_for_updates` | Check for updates | the redeliver button |
 | `status.try_again` | Try sending again | the retry button |
@@ -1399,10 +1462,19 @@ configure({
 | `errors.disconnect_unreachable` | Couldn't reach QuickBooks' sync service just now. Try disconnecting again in a minute. | a disconnect QuBe Sync didn't answer (`DISCONNECT_NO_ANSWER`) |
 | `errors.still_syncing` | Something is still syncing with this company file. Let it finish, or answer its question, then disconnect. | a disconnect while work is going (`RUNS_GOING`) |
 | `errors.question_changed` | This question changed after the page loaded, so your answer wasn't sent. The page now shows the latest. | an answer to a changed question (`QUESTION_CHANGED`) |
+| `errors.question_moved_on` | This question was already answered or has changed, so your answer wasn't sent. If QuickBooks needs anything else, it will ask here. | an answer QuBe Sync says came too late (409 or 400, `MOVED_ON`) |
 | `errors.answer_refused`, `errors.answer_refused_with` | That answer couldn't be used. Check it and try again.; That answer couldn't be used: %{detail} | an answer QuBe Sync refused (422) |
 | `question.set_all` | Set all to: | before a rows field's buttons that set every record's choice |
-| `question.use_for_all` | Use for all %{count} | under a filled field other records ask too |
-| `question.or` | or | between picks and a form choice |
+| `question.use_for_all.one`, `.other` | Use for the other record too; Use for the other %{count} records too | under a filled field other records ask too (a plain string for `question.use_for_all` serves both) |
+| `question.used_for_all.one`, `.other` | Also filled in on the other record.; Also filled in on the other %{count} records. | after it's pressed |
+| `question.choose` | Choose… | a select's first option |
+| `question.optional` | (optional) | after the label of a field that isn't required |
+| `question.needs_script` | Answering this needs JavaScript. … | a rows field's `<noscript>` line |
+| `question.search_changed` | This question has changed. Reload the page to see the latest. | a search answered 409 |
+| `question.step`, `question.back`, `question.next` | %{position} of %{count}; Back; Next | a rows field asked one record at a time |
+| `question.disclose_choice` | or %{label}… | a name clash's rename, behind a disclosure |
+| `question.search_quickbooks` | Search QuickBooks… | a search box under offered records |
+| `question.or` | or | between forms |
 | `question.use_pick` | Use this one | at the end of each pick's row |
 | `question.pick_a_match` | Pick one of the matches. | a search box with text but no pick, on submit |
 | `question.no_matches`, `question.searching`, `question.search_failed` | No matches; Searching…; Search isn't available right now. Try again in a moment. | the search box's matches |

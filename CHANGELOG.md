@@ -45,6 +45,23 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
   message, detail }`, the message a sentence from the answer's body and the detail its status. The
   run status shows it in place of "it couldn't be sent".
 - `run.errorDetail()` is the error's `hint` (an older error's `detail` still reads).
+- A start QuBe Sync refuses with 422 `realtime_required` keeps its run, as state
+  `realtime_required` with `error` `{ code, detail }`, rather than failing it (0.3.0 marked it
+  `failed`). It isn't ended; the sync status reads `failed` with `retry`, and the run status shows
+  the detail and "Try sending again". `run.retryStart()`, the retry route or starting again sends it
+  with the same Idempotency-Key once the connection is upgraded (QuBe Sync stores nothing for that
+  refusal); `run.realtimeRequired()`, `Operation.RETRYABLE_STATES`.
+- An answer QuBe Sync says came too late (a 409, or a 400 such as `not_awaiting_input`) puts the run
+  back to running, as one it took does, and the page says `MOVED_ON` (`errors.question_moved_on`)
+  in place of `QUESTION_CHANGED`. A newer question already on the run is left alone.
+- The question screen is qube_rails 0.3.0's (below, "The question screen"). An app that replaced
+  the `question`, `pick`, `choice` or `footer` piece, or styled `button.qube-pick` for an offered
+  record, needs to look again: an offered record's row is a `div` with its own button, a form ends in
+  `.qube-choice-actions`, and the footer has a start and an end. `button_ghost` with no classes of
+  its own no longer takes `button_secondary`'s. The run status shows a one-shot error under its
+  summary, inside the status block. The rows field's `data-qube-text-use-for-all` became
+  `-one`/`-other` (and `used-for-all`), and the message key `question.use_for_all` is plural
+  (`.one`, `.other`; a plain string still works).
 - A plain request QuickBooks may have applied reaches the kit's `timedOut(event)`, not
   `failed(event)`: routing follows `event.perhapsApplied`, so an `error` whose `errorType` is
   `outcome_unknown` or `response_too_large` goes there as a `timed_out` does. Check QuickBooks
@@ -126,6 +143,62 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
 - A start keeps the run's `runUrl` from the answer's `links.self` (a `WorkflowRun`'s), falling back
   to `links.run`; 0.3.0 read only `run`, so it stayed null. A run's `cancelUrl` is cleared when it
   ends.
+
+**The question screen** (qube_rails 0.2.1 and 0.3.0, with the same classes, so its stylesheet fits)
+- Choices are weighed by the `role` QuBe Sync sends with each (`pick`, `search`, `decline`, `cancel`,
+  `answer`; `ChoiceView#role`, `#cancel`, `QuestionView#roles`, `#matches`, `#offeredCount`). Without
+  roles (an older QuBe Sync) choices show by their shape, as before.
+- Offered records, a decline and a search show at once. Without a decline the first record is the
+  main action; beside one, every record and the decline weigh the same. A decline that says what it
+  is as a row (a choice's new `title`, `action`, `lines` and `facts`: `ChoiceView#title`, `#action`,
+  `#lines`, `#facts`, `#row`, `#detailParts`) is a row among the records; any other is a button just
+  under them (`QuestionView#alongside`, `.qube-choice-alongside`). Cancel is alone in the footer.
+- A search beside offered records is its box alone under them (`QuestionView#searches`, piece
+  `inline_search`, `.qube-search-inline`, "Search QuickBooks…", `FieldView#inline`, `#placeholder`),
+  hidden until the script runs. A picked match shows as a row like the offered ones (a hidden slot,
+  `PickedView`, `ChoiceView#slot`, `#data`), posting the search's choice with the match; a search that
+  finds nothing makes the decline the main action. With nothing offered, a search's submit waits
+  for a pick (`ChoiceView#waitsForPick`).
+- An offered record's "Use this one" is its row's only target, described by the record's name
+  (`aria-describedby`, `ChoiceView#labelId`); a row without its own button is a button whole.
+- A name clash leads with the existing record's row (QuickBooks' name, its lines, Company, Balance,
+  Added) and "Use existing" as the main action; adding it under another name waits behind "or add it
+  under another name…" (`QuestionView#disclosed`, `#midSentence`, piece `disclosure`,
+  `.qube-choice-disclosure`), whose submit is the main action once opened. A refusal of its answer
+  opens it.
+- One button row per form (`.qube-choice-actions`, new `uiClasses` piece `choice_actions`): cancel at
+  the start as a ghost, the submit at the end. A question with one form, no picks and no exit with a
+  description puts its exits in that row, each submitting its own hidden form through `form=` (pieces
+  `submit` and `exit_button`, `QuestionView#joinedForm`, `ChoiceView#formId`); otherwise the footer
+  has cancel at the start and the rest at the end. `exits` lists cancel last.
+- A rows field of two records or more asks one at a time with the script: "1 of 3"
+  (`question.step`), Back and Next (`question.back`, `question.next`) in the form's button row, the
+  submit on the last record only. It needs the script: it and its submit are hidden until it runs,
+  with a `<noscript>` line (`question.needs_script`). "Use for the other record too" / "Use for the
+  other N records too" (`question.use_for_all`, plural) and, once pressed, "Also filled in on the
+  other record." (`question.used_for_all`). A column's `default` starts chosen (`RowView#defaults`,
+  `FieldView#value`) and counts for the other columns' `when`; a blank rows label shows no heading.
+  A boolean column answers `true` or `false`, not the text `"true"`.
+- A field that isn't required says "(optional)" after its label (`question.optional`,
+  `FieldView#optional`); a checkbox doesn't. A select starts on "Choose…" (`question.choose`).
+- A refused answer (422) keeps what was typed: `answerQuestion` resolves to `{ status: 303, error,
+  refusal }` (`{ token, choice, message, values }`, the choice's text, number, checkbox and select
+  values, none kept over 1,000 characters), `qubesync/express` keeps it like an error (a
+  `qube_refusal` cookie, the session or `req.flash`) and `takeRefusal(req, res)` reads it once, and
+  `renderQuestion(status, { refusal })` shows the message inside the question with the refused
+  choice's fields filled, `aria-invalid` and described by it (`QuestionView#errorId`,
+  `FieldView#errorId`, `#invalid`, `#ariaInvalid`). A refusal for another question is ignored.
+- After a cancel is taken the run reads "Cancelling…" (`status.cancelling`, state `cancelling`, the
+  kit's own; `operation.answered(token, { taken, cancelling })`) until its next event; a quiet one
+  offers redelivery as a running one does.
+- A search box focused empty lists the first records of its list (QuBe Sync's search with `q`
+  empty); one letter still asks nothing. A search answered 409 says the question changed
+  (`question.search_changed`).
+- The behaviour script and stylesheet are qube_rails 0.3.0's: the stylesheet sits in the
+  `components` cascade layer, so Tailwind v4 utilities and any unlayered app CSS win.
+- The storyboard's samples are QuBe Sync's current prompts (with roles and its wording), its
+  refusal screen keeps what was typed, its search in a rows field returns only the row's kind, and
+  its "nothing was sent" notice shows under the question.
 
 **The rest**
 - `WorkflowRunEvent#headline` and `NotificationEvent#headline`: one plain sentence saying what
