@@ -40,6 +40,17 @@ const fresh = await qube.regenerateOnboarding(connection.id); // a new onboardin
 QuickBooks company file instead, connected as it's made (`connection.connected` comes at once), for
 testing without a Windows computer.
 
+A connection's `links.company_file` is a page where the customer switches the connection to
+another company file (`null` for a simulated connection). Offer it as "Use a different company
+file" beside your set-up-again link. It expires with `links.onboarding`, and
+`regenerateOnboarding(id)` renews both. After a switch QuBe Sync sends
+`connection.company_file_changed`: stop using every ListID and TxnID you stored for that
+connection (they belong to the old file) and treat it as not connected until
+`connection.connected` arrives again. Then query the new file by those ids: keep each found under
+the same name (a renamed, moved or copied file keeps most of them), ask your customer about each
+found under another name, and treat the rest as not in QuickBooks. The kit does all of this for
+you ([A different company file](#a-different-company-file)).
+
 Also `getConnection(id)`, `listConnections()`, `updateConnection(id, { webhookUrl, name })`,
 `deleteConnection(id)`, and for setup without hosted onboarding `setPassword(id, { password })`
 (leave `password` out to have one generated) and `getQwc(id)` (the QWC file's XML, a string).
@@ -314,8 +325,10 @@ function handleDelivery(rawBody, signatureHeader) {
       break;
 
     case "connection":
-      // connected, setup_cancelled, stalled, resumed. Dedupe on the delivery id and apply
-      // only when newer than the connection's stored revision.
+      // connected, setup_cancelled, stalled, resumed or company_file_changed (event.connected,
+      // event.companyFileChanged...). Dedupe on the delivery id and apply only when newer than the
+      // connection's stored revision. companyFileChanged: set aside the connection's ListIDs and
+      // TxnIDs, and check them on the new file once connected arrives again.
       if (alreadyProcessed(event.dedupeKey) || !event.newerThan(storedConnectionRevision(event.connectionId))) return 200;
       saveConnection(event.connectionId, event.event, event.revision, event.stallReason);
       break;
@@ -360,7 +373,7 @@ read as `null`; nothing throws.
 | `request` | no `event`, has `page_request_id` | `id`, `pageRequestId`, `state`, `page`, `iterationState`, `responseJson`, `responseXml`, `error`, `errorType`, `links`, `selfLink`, `perhapsApplied`, `responseXmlOmitted`; `dedupeKey` is `"<page_request_id>:<state>"` |
 | `workflow_run` | `workflow_run.awaiting_input`, `.completed`, `.failed`, `.cancelled` | `runId`, `reference`, `revision`, `runState`, `workflow`, `workflowId`, `connectionId`, `headline`, `prompt`, `outcome`, `output`, `error` (a `WorkflowRunError`), `summary`, `cancelReason`, `links`, `newerThan(stored)` |
 | `notification` | `workflow_run.notification` | `runId`, `reference`, `revision`, `deliveryId`, `seq`, `name`, `state`, `from`, `data`, `headline`; `dedupeKey` is the delivery id; no `newerThan` |
-| `connection` | `connection.*` | `deliveryId`, `revision`, `connection`, `connectionId`, `stallReason`, `newerThan(stored)`; `dedupeKey` is the delivery id |
+| `connection` | `connection.*` | `deliveryId`, `revision`, `connection`, `connectionId`, `stallReason`, `connected`, `setupCancelled`, `stalled`, `resumed`, `companyFileChanged`, `newerThan(stored)`; `dedupeKey` is the delivery id |
 | `name_index` | `name_index.*` | `connectionId`, `nameIndex` |
 | `unknown` | anything else | the common fields only |
 
@@ -478,11 +491,13 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `latestRun(recordType, recordId, operation, { connectionId })` | a record's newest run of an operation (on that connection, with `connectionId`), or `null` |
 | `withRunLock(id, fn)` | as `withConnectionLock`, for a run |
 | `once(runId, deliveryId, fn)` | runs `fn` unless the run has taken that delivery id (`qube_notifications`), in the same transaction, and answers whether it ran |
-| `findQuickbooksRecords(where, { limit, lock })` | `qube_quickbooks_records` rows by `connectionId` and any of `kind`, `list`, `qbId`, `recordType`, `recordId`, in id order |
+| `findQuickbooksRecords(where, { limit, lock })` | `qube_quickbooks_records` rows by `connectionId` and any of `kind`, `list`, `qbId`, `recordType`, `recordId`, in id order; `where.state` (`LINK_STATES`) narrows to `"current"` (`stale_since`, `missing_since` and `review_since` all `NULL`), `"stale"`, `"missing"` or `"review"` (that column not `NULL`) |
 | `createQuickbooksRecord(fields)` / `updateQuickbooksRecord(id, changes)` / `deleteQuickbooksRecord(id)` | |
+| `updateQuickbooksRecords(where, changes)` | writes `changes` to every row `where` matches (as `findQuickbooksRecords` takes it), and answers how many |
 | `deleteConnection(id)` | deletes the connection's runs (their notifications cascade), requests (their deliveries cascade), QuickBooks ids and sync marks, then the row; the kit calls it in a transaction |
 | `hasWorkGoing(connectionId, { endedStates })` | whether the connection has a run whose `state` isn't one of `endedStates`, or a request with no `endedAt` |
 | `getSyncMark(connectionId, workflow)` | the `qube_sync_marks` row, or `null` |
+| `deleteSyncMarks(connectionId)` | deletes every mark of the connection |
 | `advanceSyncMark(connectionId, workflow, startedAt)` | writes the mark, or moves it to `startedAt` when that's later: never back (`INSERT ... ON CONFLICT (connection_id, workflow) DO UPDATE ... WHERE started_at < EXCLUDED.started_at`) |
 | `pruneRuns({ states, before, limit })` | deletes up to `limit` runs in `states` whose `COALESCE(ended_at, updated_at)` is before `before`, and answers how many |
 | `pruneRequests({ before, limit })` | deletes up to `limit` requests whose `ended_at` is before `before`, and answers how many |
@@ -517,6 +532,27 @@ CREATE INDEX index_qube_quickbooks_records_on_connection_and_record ON qube_quic
 
 and, from 0.3.0, the `qube_sync_marks`, `qube_requests` and `qube_request_deliveries` tables, with
 their indexes: copy those three `CREATE TABLE`s and their `CREATE INDEX`es from `schema.sql`.
+
+**Upgrading to 0.4.0.** Before 0.4.0 serves any traffic, add these columns (every link read
+filters on them, so without them every link reads as unknown and every sync fails), and give your
+store `updateQuickbooksRecords`, `deleteSyncMarks` and `findQuickbooksRecords`' `where.state`, and
+keep the new fields (`connectionType`, `companyFileChangedAt`, `companyFileRevision`, `headline`,
+`staleSince`, `missingSince`, `reviewSince`, `reviewName`). `configure` refuses a store without the
+two new methods; run `qubesync/kit/store-tests` against yours.
+
+```sql
+ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20);
+ALTER TABLE qube_connections ADD COLUMN company_file_changed_at timestamp;
+ALTER TABLE qube_connections ADD COLUMN company_file_revision integer;
+ALTER TABLE qube_runs ADD COLUMN headline text;
+ALTER TABLE qube_quickbooks_records ADD COLUMN stale_since timestamp;
+ALTER TABLE qube_quickbooks_records ADD COLUMN missing_since timestamp;
+ALTER TABLE qube_quickbooks_records ADD COLUMN review_since timestamp;
+ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
+```
+
+Existing connections keep `connection_type` `NULL` until their next event (or
+`connection.refreshType()`); Connect treats such a row as the `connectionType` setting's type.
 
 ### The config file: `quickbooks-desktop/config.js`
 
@@ -594,8 +630,9 @@ app.use(qube.storyboard()); // GET /qube/storyboard, in development only
 
 | Route | What it does |
 | --- | --- |
-| `POST quickbooks/connections` | Connect, for the signed-in account. Sends its newest connection that has never connected (`pending` or `setup_cancelled`) back through setup, so clicking Connect again doesn't pile up connections. Makes a new one (the row, then QuBe Sync's connection with the row's webhook URL and the `connectionType` setting's type, then its `qubeId`, with an optional `name`) when the account has none, or with `new=1`. Redirects (303) to the setup. With `simulated=1`, outside production, it connects a simulated company file instead (below). |
+| `POST quickbooks/connections` | Connect, for the signed-in account. Sends its newest connection that has never connected (`pending` or `setup_cancelled`) back through setup, so clicking Connect again doesn't pile up connections. Makes a new one (the row, then QuBe Sync's connection with the row's webhook URL and the `connectionType` setting's type, then its `qubeId`, with an optional `name`) when the account has none, or with `new=1`. `type=realtime` or `type=standard` picks the type (any other answers 422), and only a waiting connection of that type is sent back. Redirects (303) to the setup. With `simulated=1`, outside production, it connects a simulated company file instead (below). |
 | `POST quickbooks/connections/:id/onboarding` | One of the signed-in account's connections, back through setup, with its webhook URL brought up to date (or made at QuBe Sync, for a row QuBe Sync never answered). Another account's connection answers 404. |
+| `POST quickbooks/connections/:id/company_file` | One of the signed-in account's connections, to QuBe Sync's page for switching it to another company file (its renewed `links.company_file`, else its onboarding). A simulated connection, one QuBe Sync never answered, or another account's answers 404 ([A different company file](#a-different-company-file)). |
 | `DELETE quickbooks/connections/:id` | Disconnects one of the signed-in account's connections: QuBe Sync deletes its connection (already gone counts), then the row goes, with its runs, requests, QuickBooks ids and sync marks ([below](#disconnecting)). Goes back (303) with `RUNS_GOING` while a run or request hasn't ended, or `DISCONNECT_NO_ANSWER`; another account's connection answers 404. |
 | `POST quickbooks/connections/:id/disconnect` | The same, for an HTML form, which can't send `DELETE`. |
 | `POST webhooks/qube/runs/:id` | A run's webhooks. |
@@ -659,11 +696,18 @@ can't connect a fake company file.
 
 A `Connection` is one company file: `ownerType` and `ownerId` (your account), `qubeId` (QuBe
 Sync's id, `null` until it answers), `name`, `status` (`pending`, `connected`, `setup_cancelled`,
-`stalled`), `stallReason` and `revision`. `Connection.ownedBy(account)` lists an account's, and
+`stalled`), `stallReason`, `revision`, `connectionType` (`realtime`, `standard` or `simulated`,
+as Connect made it and its events say; `connection.refreshType()` reads it from QuBe Sync after an
+upgrade) and `companyFileChangedAt`. `Connection.ownedBy(account)` lists an account's, and
 `Connection.get(id)` finds one. `connection.notCheckingIn()` is a stall because the Web Connector
 isn't calling in; `connection.webhookUrl()` is `QUBE_WEBHOOK_URL/connections/<id>`.
 
-Its own events update `status`, `stallReason` and `revision` when the event is for that connection
+A start on a connection known to be `standard()` throws `RealtimeRequired` before anything is
+written or sent: workflows run on realtime connections. Connect takes `type=realtime` or
+`type=standard` (default the `connectionType` setting; any other answers 422) and sends back
+through setup only a never-connected connection of that type.
+
+Its own events update `status`, `stallReason`, `connectionType` and `revision` when the event is for that connection
 (`qubeId`) and newer than the last one applied, under the row's lock. Then your class runs, with
 `this.connection` and `await this.owner()`.
 
@@ -729,6 +773,65 @@ async disconnected() {
 }
 ```
 
+#### A different company file
+
+A customer whose company file was renamed, moved, restored or replaced chooses "Use a different
+company file" for the connection: `POST quickbooks/connections/:id/company_file` (`switchCompanyFile`)
+renews the connection's links and sends them to its `links.company_file` (404 for a simulated
+connection). `renderManageConnection(connection, { mount, csrfToken })` writes that button and "Set up
+QuickBooks again" for a set-up connection (`connection.setUp()`), and nothing otherwise; the words
+are the messages' `connection.set_up_again` and `connection.use_different_company_file`.
+
+QuBe Sync then sends `connection.company_file_changed`. The kit sets the connection back to
+`pending`, marks every QuickBooks id kept for it stale (`staleSince`, the ids kept), deletes its sync
+marks, sets `companyFileChangedAt` and `companyFileRevision`, and calls your class's
+`companyFileChanged(event)`. A stale link is never used: `qbIdFor`, `findLinked`,
+`quickbooksRecord`, the sync status and `inQuickbooksSql` / `notInQuickbooksSql` read current links
+only, and a run made before the change no longer counts (the record reads `not_sent`). Linking a
+record again makes its row current. One that comes late (a retry after `connected`) still forgets
+the file when it's newer than `companyFileRevision`, leaving `status` and `revision` alone.
+
+On the next `connection.connected` the kit's `LinkCheck` queues a plain request per kind with stale
+links: `<kind>.query` by up to 50 ListIDs or TxnIDs (the operations index's `idParam`). QuickBooks
+answers a query by several ids where some are missing with a 500 warning that names only the first,
+and still returns every record it has, so an id the answer leaves out is missing:
+
+- found with the same name (case and spacing ignored), or kept without a name: current again, with
+  the answer's EditSequence;
+- found under another name: held for review (`reviewSince`, `reviewName`, unused). Ids carry their
+  record's creation time, so a shared id means a copied file, and a rename may be a repurposed
+  record. `connection.confirmLink(link)` makes it current with QuickBooks' name;
+  `connection.rejectLink(link)` makes it missing;
+- not found: kept as missing (`missingSince`, unused). The next company file change makes all of
+  them stale again, so a customer who switches back gets them back.
+
+A kind no query can look up by id is kept as missing when the check starts. An answer with rows it
+didn't ask for, an odd shape, or to a check queued before the last change settles nothing. After
+each batch your class's `linksChecked({ kind, found, relinked, review, missing, staleLeft })` runs
+(it logs by default); `staleLeft` is 0 once every check is done. `connection.checkStaleLinks()`
+starts the checks again by hand.
+
+While a record's link is stale, `Operation.start` and `PlainRequest.queue` throw `LinkBeingChecked`
+(queuing its kind's check again first when the last one ended, or never got an answer, over
+`LinkCheck.RETRY_AFTER_MS`, five minutes, ago); while it's under review, `LinkNeedsReview`. Both are
+`NotReady`, so nothing is sent for it until its link is settled.
+
+```js
+// in your ConnectionEvents class
+async companyFileChanged(event) {
+  await mailer.finishQuickbooksSetup(await this.owner(), this.connection); // ask them to finish the setup
+}
+
+async linksChecked({ kind, review, missing, staleLeft }) {
+  for (const { link, record, oldName, newName } of review) await Reviews.create({ linkId: link.id, record, oldName, newName });
+  // missing: not in the new file. Check a missing transaction before it's sent again.
+}
+
+// once your customer has decided
+await connection.confirmLink(review.linkId); // the same record, renamed
+await connection.rejectLink(review.linkId);  // another record: matched by name (or added) when next sent
+```
+
 #### QuickBooks ids
 
 Every ListID and TxnID your app learns is kept against its connection and its list family.
@@ -787,15 +890,18 @@ class CreateInvoice extends Operation {
     });
   }
 
+  // The records the add named, found or made, by the input's path: linked, so the next run refers
+  // to them by id. A "records" notification carries them as each pass settles them, with their
+  // names; an ending's output.refs, their ids.
+  recordForPath(path) {
+    if (path === "customer_ref") return this.record.customer;
+    const line = /^invoice_line_add\.(\d+)\.item_ref$/.exec(path);
+    return line ? get(this.record.lines[Number(line[1])], "item") : null;
+  }
+
   // How the run ended: event.outcome says which, event.output holds the result.
   async ended(event) {
-    // The records the add named, found or made, by the input's path: linked, so the next run
-    // refers to them by id.
-    await this.linkReferences(event, (path) => {
-      if (path === "customer_ref") return this.record.customer;
-      const line = /^invoice_line_add\.(\d+)\.item_ref$/.exec(path);
-      return line ? get(this.record.lines[Number(line[1])], "item") : null;
-    });
+    await this.linkReferences(event, (path) => this.recordForPath(path));
     if (event.outcome !== "added") return;
 
     const txn = (event.output && event.output.record) || {};
@@ -808,9 +914,10 @@ class CreateInvoice extends Operation {
     await this.record.update({ status: "failed" });
   }
 
-  // What a running workflow sends along (a sync's pages): taken once per delivery_id.
+  // What a running workflow sends along (a sync's pages, add_transaction's records): taken once
+  // per delivery_id.
   async notification(event) {
-    this.logEvent(event);
+    if (event.name === "records") await this.linkReferences(event, (path) => this.recordForPath(path));
   }
 }
 
@@ -838,10 +945,15 @@ second invoice; a new reference is made only once the last run has ended. The ch
 it writes the run's row first, with a new reference and state `starting`, since a webhook can come
 before it returns; starts the run with that reference as the idempotency key and
 `QUBE_WEBHOOK_URL/runs/<run id>` as its webhook URL; keeps QuBe Sync's `qubeRunId`, `state`,
-`runUrl` and `cancelUrl`; and resolves to the `Run`. The row keeps the input it sent.
+`runUrl` (the answer's `links.self`) and `cancelUrl` (cleared once the run ends); and resolves to
+the `Run`. The row keeps the input it sent. A connection known to be standard throws
+`RealtimeRequired` before any of it, and a record whose QuickBooks link is being checked after a
+company file change throws `LinkBeingChecked` or `LinkNeedsReview`
+([A different company file](#a-different-company-file)).
 
 - **Refused** (QuBe Sync answered 4xx) or an input that threw: nothing was started. The row is
-  `failed` and the error thrown; start again. Not a 409, the reference in use by a call still in
+  `failed`, with why in its `error` (`{ code: "refused", message, detail }`: a sentence from the
+  answer's body, and its status), and the error thrown; start again. Not a 409, the reference in use by a call still in
   flight (the other click of a double click): that start may land, so the run stays `starting`.
   A start refused because the connection is standard (422 `realtime_required`) throws
   `RealtimeRequired`, whose message is QuBe Sync's, saying how to upgrade it.
@@ -950,13 +1062,17 @@ retry runs it again.
 ### Run status and questions
 
 The kit keeps every ending on the run row before your handler runs: `state`, `outcome`, a
-failure's `error` (a sentence, or its code, message and detail), a cancel's `cancelReason`, and
-`endedAt`. `run.ended()`, `run.failed()` and `run.cancelled()` say which, and `run.summaryText()`
+failure's `error` (QuBe Sync's `{ code, type, message, quickbooks_message, hint }`, as the event
+carried it; an older sentence still reads), a cancel's `cancelReason`, `endedAt`, and each event's
+`headline` (one sentence for a person, shown under an ended run's status when its reason doesn't
+already say it). `run.ended()`, `run.failed()` and `run.cancelled()` say which, and `run.summaryText()`
 says it in a few words for your user: "Added to QuickBooks", "Done", "Couldn't sync", "Cancelled",
 "Needs your answer", "Sending to QuickBooks", "Still waiting for QuickBooks" (a start unconfirmed
-for a minute) or "Syncing with QuickBooks". `run.reasonText()` says why it failed or was cancelled,
+for a minute) or "Syncing with QuickBooks"; an outcome with errors (`push_records`'
+`pushed_with_errors`, `run.withErrors()`) reads "Done, but some didn't go through", with
+`qube-run-with-errors` on the status. `run.reasonText()` says why it failed or was cancelled,
 as a sentence (the error's message, or the reason your app gave), and `null` otherwise.
-`run.errorMessage()` and `run.errorDetail()` give the error's parts. The words are the `messages`
+`run.errorMessage()` and `run.errorDetail()` (its hint) give the error's parts. The words are the `messages`
 setting's ([Wording and translations](#wording-and-translations)).
 
 Show the record's [sync status](#sync-status) and its run's question on the record's page, with the
@@ -1256,6 +1372,8 @@ configure({
 | `status.in_quickbooks` | In QuickBooks | the status, linked |
 | `status.added` | Added to QuickBooks | the status, an add that completed |
 | `status.done`, `status.done_with` | Done; Done: %{outcome} | the status, completed |
+| `status.done_with_errors` | Done, but some didn't go through | the status, completed on an outcome with errors |
+| `status.realtime_required` | This company file's connection needs an upgrade to realtime before this can sync. | `RealtimeRequired`'s message for a start on a standard connection |
 | `status.failed` | Couldn't sync | the status, failed (why is `reasonText`, below it) |
 | `status.not_started` | it couldn't be sent | a failure's message for a start that never went out |
 | `status.cancelled` | Cancelled | the status, cancelled (the reason, if any, below it) |
@@ -1271,6 +1389,8 @@ configure({
 | `status.stalled.not_checking_in` | QuickBooks hasn't checked in for a while, so this is waiting. Make sure the computer with QuickBooks is on and the Web Connector is running. | why, when the Web Connector isn't calling in |
 | `status.stalled.quickbooks_unavailable` | The Web Connector is checking in but can't open QuickBooks. Open the company file in QuickBooks on that computer. | why, when QuickBooks is closed |
 | `status.stalled.other` | Syncing with QuickBooks has stopped for now. Check the computer with QuickBooks and its Web Connector. | any other stall reason |
+| `connection.set_up_again` | Set up QuickBooks again | `renderManageConnection` |
+| `connection.use_different_company_file` | Use a different company file | `renderManageConnection` |
 | `errors.not_starting` | This was already sent, so there's nothing to try again. | a retry of a start that isn't waiting (`NOT_STARTING`) |
 | `errors.not_quiet` | This was updated recently. Check again in a few minutes. | a redeliver of a run that isn't quiet (`NOT_QUIET`) |
 | `errors.no_update_yet` | There's no update yet. Check again in a few minutes. | a redeliver with nothing to send (`REDELIVERY_REFUSED[409]`) |
