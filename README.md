@@ -497,7 +497,7 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `countQuickbooksRecords(where)` / `quickbooksRecordKinds(where)` | how many rows `where` matches; their distinct kinds (`SELECT COUNT(*)`, `SELECT DISTINCT kind`), so a link check never loads every stale row |
 | `deleteConnection(id)` | deletes the connection's runs (their notifications cascade), requests (their deliveries cascade), QuickBooks ids and sync marks, then the row; the kit calls it in a transaction |
 | `hasWorkGoing(connectionId, { endedStates, ignoringOperationPrefix })` | whether the connection has a run whose `state` isn't one of `endedStates`, or a request with no `endedAt` (one whose `operation` starts with `ignoringOperationPrefix`, the kit's own link checks, aside) |
-| `countRequests({ connectionId, operation, states, since })` | how many of the connection's requests of `operation` are in `states`, made at or after `since` when given (a link check's failed tries) |
+| `recentRequests({ connectionId, operation, since, limit })` | the connection's requests of `operation` made at or after `since` when given, newest first (id descending), at most `limit` (a link check's recent tries) |
 | `getSyncMark(connectionId, workflow)` | the `qube_sync_marks` row, or `null` |
 | `deleteSyncMarks(connectionId)` | deletes every mark of the connection |
 | `advanceSyncMark(connectionId, workflow, startedAt)` | writes the mark, or moves it to `startedAt` when that's later: never back (`INSERT ... ON CONFLICT (connection_id, workflow) DO UPDATE ... WHERE started_at < EXCLUDED.started_at`) |
@@ -537,7 +537,7 @@ their indexes: copy those three `CREATE TABLE`s and their `CREATE INDEX`es from 
 
 **Upgrading to 0.4.0.** Before 0.4.0 serves any traffic, add these columns (every link read
 filters on them, so without them every link reads as unknown and every sync fails), and give your
-store `updateQuickbooksRecords`, `countQuickbooksRecords`, `quickbooksRecordKinds`, `countRequests`,
+store `updateQuickbooksRecords`, `countQuickbooksRecords`, `quickbooksRecordKinds`, `recentRequests`,
 `deleteSyncMarks`, `hasWorkGoing`'s `ignoringOperationPrefix` and `findQuickbooksRecords`'
 `where.state` and `where.id`, and
 keep the new fields (`connectionType`, `companyFileChangedAt`, `companyFileRevision`, `headline`,
@@ -804,16 +804,85 @@ only, and a run made before the change no longer counts (the record reads `not_s
 record again makes its row current. One that comes late (a retry after `connected`) still forgets
 the file when it's newer than `companyFileRevision`, leaving `status` and `revision` alone.
 
-Work from before the change is the old file's (`connection.beforeCompanyFileChange(row)`). A late
-event for such a run or request is still applied (state, outcome, revision) and your handlers still
-run, but no sync mark advances, and `connection.link` (so `linkReferences` too) writes nothing and
-resolves to `null`, logged, inside them (`connection.holdingLinks(reason, fn)`). `Operation.start`
-and `PlainRequest.queue` never reuse one that hasn't ended here (`starting`, `realtime_required`,
-running, or a queue QuBe Sync never confirmed), which a retry would send again with the old file's
-ids: a run is ended `cancelled` (`cancelReason` the messages' `status.company_file_changed`), a
-request `failed` (`error` `{ error_type: "company_file_changed" }`), logged, and a new one is made
-with a new reference. A link check from before the change is ended the same way, so `connected`
-asks the new file at once.
+**Work from the old file.** A run or plain request made before `companyFileChangedAt` (as this app
+applied the change, `connection.beforeCompanyFileChange(row)`) is the old file's. That time is when
+the webhook was applied, not when the customer switched, so a run started in between counts as the
+old file's too. It may have run on either file, so its ids are checked rather than trusted or
+dropped.
+
+- Its late events are still applied (state, outcome, revision) and your handlers still run. No sync
+  mark advances, and `connection.link` (so `linkReferences` too) writes its link stale, with the id
+  the answer gave, however the handler reaches the connection (`connection.holdingLinks(reason,
+  fn)`, per connection id for the handler's async context). A held link never displaces a current
+  one: then nothing is written and `link` resolves to `null`. Once the connection is connected,
+  `LinkCheck` looks the stale links up on the open file: an old file's id goes missing, one the open
+  file has is current again. A completed old run then counts for the sync status once its record's
+  link is current.
+- It's never sent again, and never ended here on the kit's say-so alone. Before `Operation.start`,
+  `PlainRequest.queue`, `run.retryStart()` or `queuedRequest.retryQueue()` sends a record whose last
+  run or request is the old file's and hasn't ended here, the kit settles it with QuBe Sync first
+  (`OldFileWork`), outside the connection's lock and before it checks the record's links, so a live
+  old run is cancelled even while they're checked. The rules below say how. Anything still going
+  throws `OldFileWorkPending` (a `NotReady`) and sends nothing: retry it from a job.
+
+  Once it has ended, a new run or request is made with a new reference, built from the record as it
+  is now. Its revision isn't touched, so its last webhooks still apply. A retry of a row that has
+  ended throws a `TypeError`, as before, and so does one whose record is gone.
+
+Two things it doesn't do, by design: an old-window handler that links an id already current keeps
+the current row as it is, EditSequence included, and a plain request QuickBooks answered whose
+webhook never came within a day is ended without its answer, so queueing the record again sends it
+again.
+
+#### The rules, in one place
+
+The same rules as qube_rails 0.3.1's README. "Old" means: made before the connection's
+`companyFileChangedAt` and not ended here. "Last send" is the later of `createdAt` and `updatedAt`,
+which each start, queue and retry stamps.
+
+1. **Late events of old work** are applied as usual and your handlers run, but no sync mark
+   advances and every `link` on that connection writes the row stale with the id given; a link onto
+   an id or record that's current writes nothing (`null`). Then, if the connection is connected, its
+   stale links are checked.
+2. **Sending a record whose latest run or request is old** (start, queue or a retry) first settles
+   it with QuBe Sync, outside the connection lock and before the record's link check; a retry of an
+   ended row, or one whose record is gone, throws a `TypeError`.
+   - Run, `realtime_required`: ended here `cancelled`.
+   - Run without a `qubeRunId`: looked up by reference (`GET .../workflow-runs?reference=`); not
+     found and last sent over 5 minutes ago (`OldFileWork.UNCONFIRMED_AFTER_MS`), ended here
+     `cancelled` (`cancelReason` the messages' `status.company_file_changed`); not found and sooner,
+     pending.
+   - Run QuBe Sync knows: cancelled there (`links.cancel`; a 409 or 404 is read again). `failed` or
+     `cancelled`: ended here so. `completed`: redelivered and pending, until a day after its last
+     send (`OldFileWork.DELIVERY_WINDOW_MS`), then the run QuBe Sync returns is applied as its
+     completed webhook, through your operation's own handler (links stale), or, when the operation
+     or record is gone, it's just ended `completed`. Anything else: pending.
+   - The kit's own link check: ended here `failed` at once (its answer settles nothing).
+   - Request without a `qubeId`: last sent over 5 minutes ago, ended here `failed` (`error` `{
+     error_type: "company_file_changed" }`); sooner, pending.
+   - Request QuBe Sync knows: read; `waiting` / `retryable` discarded and read again; 404 ended
+     `failed`; `response_received` pending until a day after its last send, then ended so;
+     `error` / `timed_out` / `discarded` ended with QuBe Sync's state and error; anything else
+     pending.
+   - Pending throws `OldFileWorkPending` and sends nothing. Ending here writes the state under the
+     row lock, only if it hasn't ended meanwhile, and keeps the revision.
+3. **Sync status**: an old run not ended here reads `sending`; an old run that completed counts once
+   the record's link is current; any other old run counts as none.
+4. **Link checks give up** on a kind when, among its checks since the change, counted newest first
+   and stopping at the first ended one that isn't failed, 3 failed (an error, a timeout, a discard,
+   an answer it can't trust, no answer) or 3 queues were refused 400, 404 or 422
+   (`LinkCheck.LASTING_REFUSALS`; a refused queue is kept `failed` with `error` `{ error_type:
+   "refused", status }`, counted on its own; 401, 403, 408, 429 and 5xx don't count). Its stale
+   links are then kept missing and reported. A later trusted answer settles stale and missing links
+   alike (each locked): found under the same name, current; under another, held for review with
+   missing cleared.
+5. **No answer**: a check QuBe Sync took, unanswered for an hour (`LinkCheck.NO_ANSWER_AFTER_MS`)
+   counted from the later of its own and the connection's last change (so time the connection was
+   stalled or set up again doesn't count), is failed under its lock (`error_type` `no_answer`) and
+   queued again when a held record is sent while the connection is connected. A late answer to it
+   is still settled and reported.
+6. **Reports** (`linksChecked`) run inside the answer's row lock, so one that throws rolls the
+   answer back and the job's retry settles and reports it again; the next batch is queued after.
 
 On the next `connection.connected` the kit's `LinkCheck` queues a plain request per kind with stale
 links: `<kind>.query` by up to 50 ListIDs or TxnIDs (the operations index's `idParam`). QuickBooks
@@ -831,13 +900,9 @@ and still returns every record it has, so an id the answer leaves out is missing
 
 A kind no query can look up by id is kept as missing when the check starts. An answer with rows it
 didn't ask for or an odd shape settles nothing and fails the check (`state` `failed`); one to a
-check queued before the last change settles nothing. A check QuBe Sync took but never answered (its
-webhook lost) is failed (`error` `{ error_type: "no_answer" }`) and queued again when a held record
-is sent after `LinkCheck.NO_ANSWER_AFTER_MS` (an hour); nothing is revived while the connection is
-stalled. After `LinkCheck.MAX_ATTEMPTS` (3) failed checks of a kind since the last change (errors,
-timeouts, discards, answers it can't trust, no answer: `LinkCheck.FAILED_STATES`), its links still
-stale are kept as missing and reported in `linksChecked`, and that's logged; the next change starts
-the count again. After
+check queued before the last change settles nothing. A failed check is asked again on the
+connection's next event, by `connection.checkStaleLinks()`, or when your app sends one of its
+records, until the rules above give up on it. After
 each batch your class's `linksChecked({ kind, found, relinked, review, missing, staleLeft })` runs
 (it logs by default); `staleLeft` is 0 once every check is done. `connection.checkStaleLinks()`
 starts the checks again by hand.
@@ -868,8 +933,9 @@ connection's links under review (the oldest `REVIEW_LINKS_SHOWN`, 100), each wit
 type, or `label(record)`'s words), the name it was kept with and QuickBooks' name now, and "Same
 record" / "Not the same" buttons posting to `POST quickbooks/connections/:id/links/:linkId/confirm`
 and `/reject` (`settleLink`, and `connect()`'s routes), which call `confirmLink` / `rejectLink` and go
-back to the page (303). They're scoped like `company_file`: another account's connection, a link on
-another connection, or one not under review answers 404. It resolves to `""` when none is under
+back to the page (303). They're scoped like `company_file`: another account's connection or a link on
+another connection answers 404; a link settled already (a second click, another tab) or a current
+one goes back as it is. It resolves to `""` when none is under
 review. The words are the messages' `connection.review_links.intro`, `.renamed`, `.same` and
 `.not_same`.
 
