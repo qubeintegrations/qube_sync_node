@@ -18,6 +18,28 @@
 -- since nothing queries inside them. The 100-character limits keep the composite indexes inside MySQL's 3072-byte key
 -- limit under utf8mb4.
 --
+-- connection_type is "realtime", "standard" or "simulated", as onboarding made it and its events
+-- say. company_file_changed_at and company_file_revision are when the customer last switched the
+-- connection to another company file (connection.company_file_changed) and that event's revision.
+-- A QuickBooks id with stale_since is the old file's until the kit checks it on the new one; one
+-- with missing_since wasn't there, and one with review_since was, under another name (review_name).
+-- None of those is used. A headline is the run's last event's sentence for a person.
+--
+-- Upgrading from qubesync 0.3, before 0.4 serves traffic (every link read filters on these).
+-- Existing connections get connection_type 'realtime' (onboarding's default before), as qube_rails'
+-- migration gives them; a standard one is corrected by its next event or connection.refreshType().
+-- MySQL: datetime(6) for timestamp, varchar(255) where no length is given, and NULL said
+-- explicitly on the timestamp columns (ADD COLUMN stale_since datetime(6) NULL), since
+-- explicit_defaults_for_timestamp off would make them NOT NULL.
+--   ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20) NOT NULL DEFAULT 'realtime';
+--   ALTER TABLE qube_connections ADD COLUMN company_file_changed_at timestamp;
+--   ALTER TABLE qube_connections ADD COLUMN company_file_revision integer;
+--   ALTER TABLE qube_runs ADD COLUMN headline text;
+--   ALTER TABLE qube_quickbooks_records ADD COLUMN stale_since timestamp;
+--   ALTER TABLE qube_quickbooks_records ADD COLUMN missing_since timestamp;
+--   ALTER TABLE qube_quickbooks_records ADD COLUMN review_since timestamp;
+--   ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
+--
 -- A store's locks (withRunLock, withConnectionLock, withRequestLock) are a row lock in a
 -- transaction. On PostgreSQL take it with `SELECT ... FOR NO KEY UPDATE`: plain FOR UPDATE also
 -- blocks the foreign-key check of a run or QuickBooks id inserted against that connection from
@@ -32,6 +54,9 @@ CREATE TABLE qube_connections (
   status varchar NOT NULL DEFAULT 'pending',
   stall_reason varchar,
   revision integer,
+  connection_type varchar(20) NOT NULL DEFAULT 'realtime',
+  company_file_changed_at timestamp,
+  company_file_revision integer,
   created_at timestamp NOT NULL,
   updated_at timestamp NOT NULL
 );
@@ -57,6 +82,7 @@ CREATE TABLE qube_runs (
   links text,
   run_url varchar,
   cancel_url varchar,
+  headline text,
   created_at timestamp NOT NULL,
   updated_at timestamp NOT NULL,
   CONSTRAINT fk_qube_runs_connection_id FOREIGN KEY (connection_id) REFERENCES qube_connections (id)
@@ -88,6 +114,10 @@ CREATE TABLE qube_quickbooks_records (
   name varchar,
   record_type varchar(100),
   record_id varchar,
+  stale_since timestamp,
+  missing_since timestamp,
+  review_since timestamp,
+  review_name varchar,
   created_at timestamp NOT NULL,
   updated_at timestamp NOT NULL,
   CONSTRAINT fk_qube_quickbooks_records_connection_id FOREIGN KEY (connection_id) REFERENCES qube_connections (id)

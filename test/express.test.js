@@ -283,6 +283,212 @@ describe("express: connect", () => {
     assert.throws(() => kit.configure({ connectionType: "fast" }), /connectionType is "realtime" or "standard"/);
   });
 
+  it("takes type=standard, keeps the type on the row, sends back only a waiting row of that type, and refuses any other type with 422", async () => {
+    reset();
+    const account = tables.Account.add();
+    const waiting = await makeConnection(account, { qubeId: "q-rt", status: "pending" });
+    await waiting.update({ connectionType: "realtime" });
+    // Never typed by an event, so QuBe Sync is asked its type: it is realtime.
+    answer(data({ id: "q-rt", type: "realtime" }), onboarding("q-std"));
+    const res = await request(app(), form("/quickbooks/connections", { type: "standard" }, account));
+    assert.strictEqual(res.headers.location, "https://qubesync.com/onboard/q-std");
+    assert.deepStrictEqual([fake.received[0].method, fake.received[0].path], ["GET", "/api/v2/connections/q-rt"]);
+    assert.strictEqual(fake.received[1].body.type, "standard");
+    const made = (await kit.Connection.ownedBy(account)).find((c) => c.qubeId === "q-std");
+    assert.strictEqual(made.connectionType, "standard");
+    fake.received = [];
+    assert.strictEqual((await request(app(), form("/quickbooks/connections", { type: "fast" }, account))).status, 422);
+    assert.strictEqual(fake.received.length, 0);
+  });
+
+  it("POST /quickbooks/connections/:id/company_file renews the links and sends them to switch the company file, else to onboarding", async () => {
+    reset();
+    const account = tables.Account.add();
+    const connection = await makeConnection(account, { qubeId: "q-1" });
+    const companyFile = "https://qubesync.com/onboarding/abc/company-file";
+    answer(data({ id: "q-1" }), data({ links: { onboarding: "https://qubesync.com/onboard/q-1", company_file: companyFile } }));
+    const res = await request(app(), form(`/quickbooks/connections/${connection.id}/company_file`, {}, account));
+    assert.deepStrictEqual([res.status, res.headers.location], [303, companyFile]);
+    assert.deepStrictEqual(fake.received.map((r) => [r.method, r.path]), [
+      ["PUT", "/api/v2/connections/q-1"],
+      ["POST", "/api/v2/connections/q-1/onboarding-url"],
+    ]);
+    answer(data({ id: "q-1" }), data({ links: { onboarding: "https://qubesync.com/onboard/q-1", company_file: null } }));
+    const fallback = await request(app(), form(`/quickbooks/connections/${connection.id}/company_file`, {}, account));
+    assert.strictEqual(fallback.headers.location, "https://qubesync.com/onboard/q-1");
+  });
+
+  it("answers 404 for switching a simulated connection, one QuBe Sync never answered, or another account's; 401 signed out", async () => {
+    reset();
+    const account = tables.Account.add();
+    const simulated = await makeConnection(account, { qubeId: "q-sim" });
+    await simulated.update({ connectionType: "simulated" });
+    const lost = await makeConnection(account, { qubeId: null, status: "pending" });
+    const mine = await makeConnection(account, { qubeId: "q-1" });
+    const other = tables.Account.add();
+    for (const [id, who] of [[simulated.id, account], [lost.id, account], [mine.id, other], ["nope", account]]) {
+      assert.strictEqual((await request(app(), form(`/quickbooks/connections/${id}/company_file`, {}, who))).status, 404, String(id));
+    }
+    assert.strictEqual(fake.received.length, 0);
+    const res = await request(app(), form(`/quickbooks/connections/${mine.id}/company_file`, {}, null));
+    assert.strictEqual(res.status, 401);
+  });
+
+  it("reuses a pending row from before the type was kept, labelled realtime, that QuBe Sync says is standard", async () => {
+    reset({ connectionType: "standard" });
+    const account = tables.Account.add();
+    const old = await makeConnection(account, { qubeId: "conn-q-old", status: "pending" }); // the column's default type
+    answer(data({ id: "conn-q-old", type: "standard" }), data({ id: "conn-q-old" }), onboarding("conn-q-old"));
+    const res = await request(app(), form("/quickbooks/connections", {}, account));
+    assert.strictEqual(res.headers.location, "https://qubesync.com/onboard/conn-q-old");
+    assert.deepStrictEqual(fake.received.map((r) => [r.method, r.path]), [
+      ["GET", "/api/v2/connections/conn-q-old"],
+      ["PUT", "/api/v2/connections/conn-q-old"],
+      ["POST", "/api/v2/connections/conn-q-old/onboarding-url"],
+    ]);
+    assert.strictEqual((await kit.Connection.get(old.id)).connectionType, "standard");
+    assert.strictEqual((await kit.Connection.ownedBy(account)).length, 1);
+  });
+
+  it("asks about a row once: a type QuBe Sync confirmed isn't asked again, and the first lookup with no answer ends them", async () => {
+    reset({ connectionType: "standard" });
+    const account = tables.Account.add();
+    const checked = await makeConnection(account, { qubeId: "conn-q-real", status: "pending" });
+    let made = 0;
+    fake.router = (req) => {
+      if (req.method === "GET" && req.path === "/api/v2/connections/conn-q-real") return data({ id: "conn-q-real", type: "realtime" });
+      if (req.method === "GET" && req.path.startsWith("/api/v2/connections/conn-q-old-")) return { destroy: true };
+      if (req.method === "POST" && req.path === "/api/v2/connections") return onboarding(`conn-q-new-${(made += 1)}`);
+      return undefined;
+    };
+    const connectStandard = async () => {
+      await request(app(), form("/quickbooks/connections", {}, account));
+      for (const row of await kit.Connection.ownedBy(account)) if (row.connectionType === "standard") await row.update({ status: "connected" });
+    };
+    await connectStandard();
+    const after = await kit.Connection.get(checked.id);
+    assert.deepStrictEqual([after.connectionType, after.revision], ["realtime", 0]);
+    await connectStandard();
+    assert.strictEqual(fake.received.filter((r) => r.path === "/api/v2/connections/conn-q-real").length, 1);
+
+    for (const i of [0, 1]) await makeConnection(account, { qubeId: `conn-q-old-${i}`, status: "pending" });
+    await connectStandard();
+    assert.strictEqual(fake.received.filter((r) => r.path.startsWith("/api/v2/connections/conn-q-old-")).length, 1);
+  });
+
+  it("doesn't ask about a row an event has already typed, and makes a new one if QuBe Sync can't say", async () => {
+    reset({ connectionType: "standard" });
+    const account = tables.Account.add();
+    await (await makeConnection(account, { qubeId: "conn-q-typed", status: "setup_cancelled" })).update({ revision: 3 });
+    await makeConnection(account, { qubeId: "conn-q-old", status: "pending" });
+    answer(apiError(500, "boom"), onboarding("conn-q-new"));
+    const res = await request(app(), form("/quickbooks/connections", {}, account));
+    assert.strictEqual(res.headers.location, "https://qubesync.com/onboard/conn-q-new");
+    assert.ok(!fake.received.some((r) => r.path === "/api/v2/connections/conn-q-typed"));
+    const made = (await kit.Connection.ownedBy(account)).find((c) => c.qubeId === "conn-q-new");
+    assert.strictEqual(made.connectionType, "standard");
+    assert.match(loggedText(), /couldn't read connection \d+'s type/);
+  });
+
+  describe("links under review", () => {
+    async function underReview(connection, record, qbId = "80000024-1760999990") {
+      const link = await connection.link(record, { kind: "customer", qbId, name: "Riverbend Electric" });
+      return kit.settings().store.updateQuickbooksRecord(link.id, { reviewSince: new Date(), reviewName: "Riverbend Plumbing" });
+    }
+
+    it("renderReviewLinks lists each with its record, old name and QuickBooks' new name, and two buttons; nothing with none", async () => {
+      reset();
+      const account = tables.Account.add();
+      const connection = await makeConnection(account, { qubeId: "q-1" });
+      const customer = tables.Customer.add({ name: "Riverbend Electric" });
+      assert.strictEqual(await kit.renderReviewLinks(connection), "");
+      const link = await underReview(connection, customer);
+      const html = await kit.renderReviewLinks(connection, { mount: "/app", csrfToken: "tok" });
+      assert.ok(html.includes(`<section class="qube-review-links" id="qube-review-links-${connection.id}">`));
+      assert.ok(html.includes(`<li class="qube-review-link" id="qube-review-link-${link.id}">`));
+      assert.ok(html.includes("Customer “Riverbend Electric” is “Riverbend Plumbing” in QuickBooks now."));
+      assert.ok(html.includes(`<form class="qube-confirm-link-form" method="post" action="/app/quickbooks/connections/${connection.id}/links/${link.id}/confirm">`));
+      assert.ok(html.includes(`<form class="qube-reject-link-form" method="post" action="/app/quickbooks/connections/${connection.id}/links/${link.id}/reject">`));
+      assert.ok(html.includes(">Same record</button>") && html.includes(">Not the same</button>") && html.includes(`value="tok"`));
+      assert.ok(!html.includes("data-turbo")); // a redirect back on the same site
+      assert.ok((await kit.renderReviewLinks(connection, { label: (r) => `the contact ${r.name}` })).includes("the contact Riverbend Electric “Riverbend Electric”"));
+    });
+
+    it("confirms a link (current, with QuickBooks' name) or rejects it (missing), and goes back", async () => {
+      reset();
+      const account = tables.Account.add();
+      const connection = await makeConnection(account, { qubeId: "q-1" });
+      const customer = tables.Customer.add({ name: "Riverbend Electric" });
+      let link = await underReview(connection, customer);
+      let res = await request(app(), form(`/quickbooks/connections/${connection.id}/links/${link.id}/confirm`, {}, account, { Referer: "/account" }));
+      assert.deepStrictEqual([res.status, res.headers.location], [303, "/account"]);
+      const [confirmed] = await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id, id: String(link.id) });
+      assert.deepStrictEqual([confirmed.reviewSince, confirmed.name, confirmed.missingSince], [null, "Riverbend Plumbing", null]);
+      assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), "80000024-1760999990");
+
+      link = await kit.settings().store.updateQuickbooksRecord(link.id, { reviewSince: new Date(), reviewName: "Riverbend Plumbing", name: "Riverbend Electric" });
+      res = await request(app(), form(`/quickbooks/connections/${connection.id}/links/${link.id}/reject`, {}, account));
+      assert.strictEqual(res.status, 303);
+      const [rejected] = await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id, id: String(link.id) });
+      assert.deepStrictEqual([rejected.reviewSince, rejected.name], [null, "Riverbend Electric"]);
+      assert.ok(rejected.missingSince instanceof Date);
+      assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), null);
+    });
+
+    it("answers 404 for a link id that matches nothing or isn't an id, and lets any other error from settling through", async () => {
+      reset();
+      const account = tables.Account.add();
+      const connection = await makeConnection(account, { qubeId: "q-1" });
+      const link = await underReview(connection, tables.Customer.add({ name: "Riverbend Electric" }));
+      for (const bad of ["abc", `${link.id}abc`, "999"]) {
+        assert.strictEqual((await request(app(), form(`/quickbooks/connections/${connection.id}/links/${bad}/confirm`, {}, account))).status, 404, bad);
+      }
+      const real = kit.Connection.prototype.confirmLink;
+      kit.Connection.prototype.confirmLink = async () => {
+        throw new TypeError("a store bug");
+      };
+      try {
+        await assert.rejects(kit.settleLink({ request: { account }, id: connection.id, linkId: link.id, how: "confirm" }), /a store bug/);
+      } finally {
+        kit.Connection.prototype.confirmLink = real;
+      }
+    });
+
+    it("goes back, changing nothing, for a link settled already (a second click, or another tab)", async () => {
+      reset();
+      const account = tables.Account.add();
+      const connection = await makeConnection(account, { qubeId: "q-1" });
+      const link = await underReview(connection, tables.Customer.add({ name: "Riverbend Electric" }));
+      await request(app(), form(`/quickbooks/connections/${connection.id}/links/${link.id}/confirm`, {}, account));
+      const res = await request(app(), form(`/quickbooks/connections/${connection.id}/links/${link.id}/reject`, {}, account));
+      assert.strictEqual(res.status, 303);
+      const [row] = await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id, id: String(link.id) });
+      assert.deepStrictEqual([row.missingSince, row.reviewSince, row.name], [null, null, "Riverbend Plumbing"]);
+    });
+
+    it("answers 404 for another account's connection or a link on another connection, and leaves a current link be; 401 signed out", async () => {
+      reset();
+      const account = tables.Account.add();
+      const connection = await makeConnection(account, { qubeId: "q-1" });
+      const otherAccount = tables.Account.add();
+      const other = await makeConnection(otherAccount, { qubeId: "q-2" });
+      const theirs = await underReview(other, tables.Customer.add({ name: "Theirs" }));
+      const mineElsewhere = await makeConnection(account, { qubeId: "q-3" });
+      const elsewhere = await underReview(mineElsewhere, tables.Customer.add({ name: "Mine" }), "80000030-1");
+      const current = await connection.link(tables.Customer.add({ name: "Current" }), { kind: "customer", qbId: "80000031-1" });
+      for (const how of ["confirm", "reject"]) {
+        for (const [conn, link] of [[other, theirs], [connection, elsewhere]]) {
+          assert.strictEqual((await request(app(), form(`/quickbooks/connections/${conn.id}/links/${link.id}/${how}`, {}, account))).status, 404, `${how} ${link.id}`);
+        }
+        assert.strictEqual((await request(app(), form(`/quickbooks/connections/${connection.id}/links/${current.id}/${how}`, {}, account))).status, 303);
+      }
+      const rows = await Promise.all([theirs, elsewhere].map(async (l) => (await kit.settings().store.findQuickbooksRecords({ connectionId: l.connectionId, id: String(l.id) }))[0]));
+      assert.ok(rows.every((r) => r.reviewSince instanceof Date));
+      assert.strictEqual((await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id, id: String(current.id) }))[0].missingSince, null);
+      assert.strictEqual((await request(app(), form(`/quickbooks/connections/${connection.id}/links/${current.id}/confirm`, {}, null))).status, 401);
+    });
+  });
+
   it("with simulated=1 makes a simulated connection on a new row and goes back to the page, even with one waiting", async () => {
     reset();
     const account = tables.Account.add();
@@ -617,20 +823,84 @@ describe("express: questions", () => {
       const { account, run } = await asking();
       answer(refusal);
       const res = await request(app(), answerForm(run, { choice: "use:1" }, account));
-      assertBackWith(res, kit.t(kit.QUESTION_CHANGED));
+      assertBackWith(res, kit.t(kit.MOVED_ON));
       const after = await reload(run);
       assert.strictEqual(after.question, null);
-      assert.strictEqual(after.state, "awaiting_input"); // a changed question leaves the state alone
+      assert.strictEqual(after.state, "running"); // the run has moved past it, until its next webhook
     }
+  });
+
+  it("reads Cancelling… after a cancel is taken, until the run's next event", async () => {
+    reset();
+    const { account, run } = await asking();
+    await run.update({ question: { ...question, choices: [...question.choices, { id: "cancel", label: "Cancel", role: "cancel", fields: [] }] } });
+    answer(data({}));
+    await request(app(), answerForm(run, { choice: "cancel" }, account));
+    const after = await reload(run);
+    assert.deepStrictEqual([after.state, after.summaryText()], ["cancelling", "Cancelling…"]);
   });
 
   it("keeps the question and says why for a 422, and raises for anything else QuBe Sync answers", async () => {
     reset();
     const { account, run } = await asking();
     answer(apiError(422, { code: "invalid", detail: "count must be whole" }));
-    let res = await request(app(), answerForm(run, { choice: "add", "data[count]": "1.5" }, account));
-    assertBackWith(res, "That answer couldn't be used: count must be whole");
-    assert.notStrictEqual((await reload(run)).question, null);
+    let res = await request(app(), answerForm(run, { choice: "add", "data[name]": "Riverbend", "data[count]": "1.5", "data[taxable]": "true" }, account));
+    assert.strictEqual(res.status, 303);
+    // The refusal goes back to its question with what was typed, for takeRefusal and renderQuestion's refusal option.
+    const cookie = [].concat(res.headers["set-cookie"] || []).find((c) => c.startsWith("qube_refusal="));
+    const refusal = JSON.parse(decodeURIComponent(cookie.split(";")[0].slice("qube_refusal=".length)));
+    assert.deepStrictEqual(refusal, { token: "tok", choice: "add", message: "That answer couldn't be used: count must be whole", values: { name: "Riverbend", count: "1.5", taxable: "true" } });
+    const kept = await reload(run);
+    assert.notStrictEqual(kept.question, null);
+    const html = kit.renderQuestion(kept, { refusal });
+    assert.ok(html.includes(`<p class="qube-error" role="alert" id="qube-error-tok">That answer couldn&#39;t be used: count must be whole</p>`));
+    assert.ok(html.includes(`<input type="number" name="data[count]" value="1.5" id="qube-tok-1-count" step="any" class="qube-input" aria-invalid="true" aria-describedby="qube-error-tok">`));
+    assert.ok(/<input type="checkbox" name="data\[taxable\]"[^>]*checked/.test(html));
+    assert.ok(!/name="data\[rate\]" value=/.test(html));
+    // Another question's refusal is ignored.
+    assert.ok(!kit.renderQuestion(kept, { refusal: { ...refusal, token: "other" } }).includes("aria-invalid"));
+    // An app that reads only takeError still shows the message, as in 0.3.0.
+    assert.strictEqual(errorCookie(res), "That answer couldn't be used: count must be whole");
+    // takeRefusal reads it back; takeError after it leaves out the message the question shows.
+    const reader = express();
+    reader.get("/", (req, res2) => {
+      const taken = qube.takeRefusal(req, res2);
+      res2.json({ refusal: taken, error: qube.takeError(req, res2) });
+    });
+    const both = [cookie.split(";")[0], [].concat(res.headers["set-cookie"]).find((c) => c.startsWith("qube_error=")).split(";")[0]].join("; ");
+    const read = await request(reader, { method: "GET", path: "/", headers: { cookie: both } });
+    assert.deepStrictEqual(JSON.parse(read.text), { refusal, error: null });
+    // Taken once: from a session, a second read finds nothing.
+    const session = {};
+    const withSession = express();
+    withSession.use((req, _res, next) => {
+      req.session = session;
+      next();
+    });
+    withSession.post("/answer", (req, res2) => {
+      res2.redirect(303, "/");
+    });
+    withSession.get("/", (req, res2) => res2.json(qube.takeRefusal(req, res2)));
+    session.qubeRefusal = JSON.stringify(refusal);
+    assert.deepStrictEqual(JSON.parse((await request(withSession, { method: "GET", path: "/" })).text), refusal);
+    assert.strictEqual(JSON.parse((await request(withSession, { method: "GET", path: "/" })).text), null);
+    // Anything but a refusal's shape is ignored.
+    for (const bad of ["[]", "{}", JSON.stringify({ ...refusal, values: { name: 1 } }), JSON.stringify({ ...refusal, values: [] }), JSON.stringify({ ...refusal, token: 5 }), "not json"]) {
+      session.qubeRefusal = bad;
+      assert.strictEqual(JSON.parse((await request(withSession, { method: "GET", path: "/" })).text), null, bad);
+    }
+    // What was typed is dropped, the message kept, when the cookie would pass 4 KB.
+    answer(apiError(422, { code: "invalid", detail: "too long" }));
+    res = await request(app(), answerForm(run, { choice: "add", "data[name]": "é".repeat(400), "data[note]": "ü".repeat(400) }, account));
+    const wide = [].concat(res.headers["set-cookie"] || []).find((c) => c.startsWith("qube_refusal="));
+    assert.ok(wide.split(";")[0].length < 4000);
+    assert.deepStrictEqual(JSON.parse(decodeURIComponent(wide.split(";")[0].slice("qube_refusal=".length))).values, {});
+    assert.strictEqual(errorCookie(res), "That answer couldn't be used: too long");
+    // Values over 1,000 characters aren't kept.
+    answer(apiError(422, { code: "invalid", detail: "too long" }));
+    res = await request(app(), answerForm(run, { choice: "add", "data[note]": "x".repeat(1001) }, account));
+    const big = [].concat(res.headers["set-cookie"] || []).find((c) => c.startsWith("qube_refusal="));
+    assert.deepStrictEqual(JSON.parse(decodeURIComponent(big.split(";")[0].slice("qube_refusal=".length))).values, {});
     answer(apiError(500, "boom"));
     res = await request(app(), answerForm(run, { choice: "use:1" }, account));
     assert.strictEqual(res.status, 500);

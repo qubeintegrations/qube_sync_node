@@ -100,6 +100,12 @@ export interface ConnectionRow {
   /** not_checking_in or quickbooks_unavailable, while stalled */
   stallReason: string | null;
   revision: number | null;
+  /** realtime (the default), standard or simulated */
+  connectionType: string;
+  /** When the customer last switched it to another company file (connection.company_file_changed). */
+  companyFileChangedAt: Date | null;
+  /** That event's revision. */
+  companyFileRevision: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -115,7 +121,7 @@ export interface RunRow {
   qubeRunId: string | null;
   input: unknown;
   revision: number;
-  /** starting, running, awaiting_input, completed, failed or cancelled */
+  /** starting, running, awaiting_input, completed, failed or cancelled; the kit's own realtime_required (a start refused for a standard connection) and cancelling (a cancel taken, until the next event) */
   state: string;
   outcome: string | null;
   /** A sentence, or { code, message, detail }, as the failed event carried it. */
@@ -125,7 +131,10 @@ export interface RunRow {
   question: QubePrompt | null;
   links: QubeLinks | null;
   runUrl: string | null;
+  /** Cleared once the run ends. */
   cancelUrl: string | null;
+  /** The last event's sentence for a person: shown, never parsed. */
+  headline: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -194,9 +203,20 @@ export interface QuickbooksRecordRow {
   name: string | null;
   recordType: string | null;
   recordId: string | null;
+  /** Set: the old company file's, until LinkCheck checks it on the new one. Unused. */
+  staleSince: Date | null;
+  /** Set: the company file it opens now doesn't have it. Unused. */
+  missingSince: Date | null;
+  /** Set: the new file has it under another name (reviewName). Unused until confirmLink or rejectLink. */
+  reviewSince: Date | null;
+  reviewName: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
+
+/** A link's state: current (the only links the kit reads), stale, missing or review. */
+export type LinkState = "current" | "stale" | "missing" | "review";
+export declare const LINK_STATES: readonly LinkState[];
 
 export interface NewConnection {
   ownerType: string;
@@ -207,6 +227,9 @@ export interface NewConnection {
   status?: string;
   stallReason?: string | null;
   revision?: number | null;
+  connectionType?: string | null;
+  companyFileChangedAt?: Date | null;
+  companyFileRevision?: number | null;
 }
 
 export interface NewRun {
@@ -231,6 +254,10 @@ export interface NewQuickbooksRecord {
   name?: string | null;
   recordType?: string | null;
   recordId?: string | null;
+  staleSince?: Date | null;
+  missingSince?: Date | null;
+  reviewSince?: Date | null;
+  reviewName?: string | null;
 }
 
 /** Which QuickBooks records: connectionId and any of the others, each matched exactly (null matches null). */
@@ -241,6 +268,10 @@ export interface QuickbooksRecordWhere {
   qbId?: string;
   recordType?: string | null;
   recordId?: string | null;
+  /** One row, by its id. */
+  id?: RowId;
+  /** Only links in this state: current is staleSince, missingSince and reviewSince all null; the others, that one set. */
+  state?: LinkState;
 }
 
 export interface FindOptions {
@@ -272,6 +303,7 @@ export interface Store {
 
   createRun(fields: NewRun): Promise<RunRow>;
   getRun(id: RowId): Promise<RunRow | null>;
+  /** Writes the updatedAt it's given (each start stamps one), else now. */
   updateRun(id: RowId, changes: Partial<RunRow>): Promise<RunRow | null>;
   /** A record's newest run of an operation (createdAt, then id, descending), or null; with connectionId, on that connection only. */
   latestRun(recordType: string, recordId: string, operation: string, options?: { connectionId?: RowId }): Promise<RunRow | null>;
@@ -289,15 +321,25 @@ export interface Store {
   createQuickbooksRecord(fields: NewQuickbooksRecord): Promise<QuickbooksRecordRow>;
   updateQuickbooksRecord(id: RowId, changes: Partial<QuickbooksRecordRow>): Promise<QuickbooksRecordRow | null>;
   deleteQuickbooksRecord(id: RowId): Promise<void>;
+  /** How many rows where matches. */
+  countQuickbooksRecords(where: QuickbooksRecordWhere): Promise<number>;
+  /** The distinct kinds of the rows where matches. */
+  quickbooksRecordKinds(where: QuickbooksRecordWhere): Promise<readonly string[]>;
+  /** Writes changes to every row matching where (a company file change marks a connection's links stale); resolves to how many. */
+  updateQuickbooksRecords(where: QuickbooksRecordWhere, changes: Partial<QuickbooksRecordRow>): Promise<number>;
 
   /** Deletes the connection with its runs (and their notifications), requests (and their deliveries), QuickBooks ids and sync marks. Called inside a transaction. */
   deleteConnection(id: RowId): Promise<unknown>;
   /** Whether the connection has a run whose state isn't one of endedStates, or a request with no endedAt. */
-  hasWorkGoing(connectionId: RowId, options: { endedStates: readonly string[] }): Promise<boolean>;
+  hasWorkGoing(connectionId: RowId, options: { endedStates: readonly string[]; ignoringOperationPrefix?: string | null }): Promise<boolean>;
+  /** A connection's requests of operation made at or after since (when given), newest first (id descending), at most limit. */
+  recentRequests(where: { connectionId: RowId; operation: string; since?: Date | null; limit: number }): Promise<QueuedRequestRow[]>;
 
   getSyncMark(connectionId: RowId, workflow: string): Promise<SyncMarkRow | null>;
   /** Writes the mark, or moves it to startedAt when that's later: never back. */
   advanceSyncMark(connectionId: RowId, workflow: string, startedAt: Date): Promise<unknown>;
+  /** Deletes every mark of the connection (a company file change). */
+  deleteSyncMarks(connectionId: RowId): Promise<unknown>;
 
   /** Deletes up to limit runs in states whose COALESCE(endedAt, updatedAt) is before `before` (their notifications with them); resolves to how many. */
   pruneRuns(options: { states: readonly string[]; before: Date; limit: number }): Promise<number>;
@@ -306,6 +348,7 @@ export interface Store {
 
   createRequest(fields: NewQueuedRequest): Promise<QueuedRequestRow>;
   getRequest(id: RowId): Promise<QueuedRequestRow | null>;
+  /** Writes the updatedAt it's given (each queue stamps one; a link check's touch), else now. */
   updateRequest(id: RowId, changes: Partial<QueuedRequestRow>): Promise<QueuedRequestRow | null>;
   /** A record's newest request of a slug (createdAt, then id, descending), or null; with connectionId, on that connection only. */
   latestRequest(recordType: string, recordId: string, operation: string, options?: { connectionId?: RowId }): Promise<QueuedRequestRow | null>;
@@ -342,6 +385,28 @@ export declare class NotConfigured extends Error {}
 export declare class UnknownOperation extends Error {}
 /** A connection's event came before its qubeId was saved: the job throws it so the queue retries. */
 export declare class NotReady extends Error {}
+/** Operation.start or PlainRequest.queue for a record whose link waits for its check after a company file change. */
+export declare class LinkBeingChecked extends NotReady {}
+/** The same for a record whose link the new company file has under another name: confirmLink or rejectLink it. */
+export declare class LinkNeedsReview extends NotReady {}
+/** A start or queue (or a retry) for a record whose last run or request, from before a company file change, may still be going at QuBe Sync. */
+export declare class OldFileWorkPending extends NotReady {}
+
+/** A record's last run or request from before its connection's company file change, settled with QuBe Sync before the record is sent again. */
+export declare const OldFileWork: {
+  readonly UNCONFIRMED_AFTER_MS: number;
+  readonly DELIVERY_WINDOW_MS: number;
+  readonly REASON: string;
+  old(row: RunRow | QueuedRequestRow | null | undefined, connection: Connection, kind: "run" | "request"): boolean;
+  /** Ends the run here once QuBe Sync confirms it's over, or throws OldFileWorkPending. */
+  settleRun(run: Run | RunRow | null | undefined, connection: Connection): Promise<void | null>;
+  /** Ends the request here once QuBe Sync confirms it's over (or discards it), or throws OldFileWorkPending. */
+  settleRequest(row: QueuedRequest | QueuedRequestRow | null | undefined, connection: Connection): Promise<void | null>;
+  checkHeldLinks(connection: Connection): Promise<void>;
+  lastSent(row: { createdAt: Date | null; updatedAt: Date | null }): number;
+  /** Throws OldFileWorkPending for row, saying why. */
+  pending(row: RunRow | QueuedRequestRow, why: string): never;
+};
 /** Operation.start was given a connection QuBe Sync hasn't made yet (no qubeId). */
 export declare class NotConnected extends TypeError {}
 /** An input's reference QuickBooks requires has no link and no name: thrown from input, so the start fails before anything is sent. */
@@ -532,7 +597,8 @@ export declare class Connection implements ConnectionRow {
   /** An owner's connections, newest first. */
   static ownedBy(owner: QubeRecord, store?: Store): Promise<Connection[]>;
   /** A new "pending" row for owner, with no qubeId. */
-  static create(owner: QubeRecord, options?: { name?: string | null }, store?: Store): Promise<Connection>;
+  static create(owner: QubeRecord, options?: { name?: string | null; connectionType?: string | null }, store?: Store): Promise<Connection>;
+  static TYPES: readonly ["realtime", "standard", "simulated"];
 
   constructor(row: ConnectionRow, store?: Store);
   readonly store: Store;
@@ -545,6 +611,9 @@ export declare class Connection implements ConnectionRow {
   status: string;
   stallReason: string | null;
   revision: number | null;
+  connectionType: string;
+  companyFileChangedAt: Date | null;
+  companyFileRevision: number | null;
   createdAt: Date;
   updatedAt: Date;
 
@@ -553,6 +622,37 @@ export declare class Connection implements ConnectionRow {
   connected(): boolean;
   /** Stalled because the Web Connector isn't checking in. */
   notCheckingIn(): boolean;
+  /** Set up, and not being set up again: connected, or stalled since. */
+  setUp(): boolean;
+  simulated(): boolean;
+  /** Workflows don't run on it: Operation.start throws RealtimeRequired. */
+  standard(): boolean;
+  /** Whether to offer "Use a different company file": set up, and not simulated. */
+  companyFileSwitchable(): boolean;
+  /** Reads its type from QuBe Sync (after an upgrade) and saves it; NotConnected for a row with no qubeId. */
+  refreshType(options?: { using?: Client; remember?: boolean }): Promise<string | null>;
+  /** Its links still to be checked against the company file it opens now. */
+  staleLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
+  hasStaleLinks(where?: Partial<QuickbooksRecordWhere>): Promise<boolean>;
+  countStaleLinks(where?: Partial<QuickbooksRecordWhere>): Promise<number>;
+  /** The kinds its stale links have, sorted. */
+  staleKinds(): Promise<string[]>;
+  /** Its links the company file it opens now doesn't have: unused. */
+  missingLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
+  /** Its links the new company file has under another name: unused until confirmLink or rejectLink. */
+  reviewLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
+  /** Whether record's link here waits for its check (nothing is sent for it meanwhile). */
+  checkingLink(record: QubeRecord): Promise<boolean>;
+  /** Whether record's link here waits for your review. */
+  linkUnderReview(record: QubeRecord): Promise<boolean>;
+  /** Throws LinkBeingChecked (queuing its check again when it's gone quiet) or LinkNeedsReview for record. */
+  waitForLinkCheck(record: QubeRecord, what?: string): Promise<void>;
+  /** A link under review is the same record: current again, with QuickBooks' name. Throws a TypeError for one that isn't under review. */
+  confirmLink(link: QuickbooksRecordRow | RowId): Promise<QuickbooksRecordRow | null>;
+  /** A link under review isn't the same record: kept as missing. */
+  rejectLink(link: QuickbooksRecordRow | RowId): Promise<QuickbooksRecordRow | null>;
+  /** Queues the checks of its stale links (LinkCheck.start), when it's connected. */
+  checkStaleLinks(): Promise<QueuedRequest[]>;
   /** The account that connected it, through the findRecord setting. */
   owner<A = any>(): Promise<A>;
   /** Writes changes to its row, and takes the row as written. */
@@ -576,7 +676,16 @@ export declare class Connection implements ConnectionRow {
   /** For a row without a qubeId: QuBe Sync's connection made for it, adopted and saved, or null. */
   adoptQubeConnection(): Promise<string | null>;
   /** Keeps record's QuickBooks id for kind; an id linked to another record moves (logged). */
-  link(record: QubeRecord, options: LinkOptions): Promise<QuickbooksRecordRow>;
+  /** Inside holdingLinks the row is written stale; null when a current link stands (nothing written). */
+  link(record: QubeRecord, options: LinkOptions): Promise<QuickbooksRecordRow | null>;
+  /** Runs fn with link writing stale on this connection (reason logged), whichever Connection reaches it: for the old company file's answers. */
+  holdingLinks<T>(reason: string, fn: () => Promise<T> | T): Promise<T>;
+  /** Why link writes stale here now (inside holdingLinks for this connection), or null. */
+  linksHeldReason(): string | null;
+  /** Made before the customer last switched it to another company file: the old file's. */
+  beforeCompanyFileChange(row: { createdAt: Date | string | null }): boolean;
+  /** QuBe Sync has made it, set up or not: offer "Set up QuickBooks again". */
+  setUpAgain(): boolean;
   /** record's QuickBooks id for kind, else its one link in the kind's family (never across the name family), or null. */
   qbIdFor(record: QubeRecord, options: { kind: string }): Promise<string | null>;
   /** Your record linked to that QuickBooks id (through findRecord), or null; without a kind, throws when the id is in two families. */
@@ -622,16 +731,21 @@ export declare class Run implements RunRow {
   links: QubeLinks | null;
   runUrl: string | null;
   cancelUrl: string | null;
+  headline: string | null;
   createdAt: Date;
   updatedAt: Date;
 
   update(changes: Partial<RunRow>): Promise<this>;
+  /** Completed on an outcome with errors (push_records' pushed_with_errors): "Done, but some didn't go through". */
+  withErrors(): boolean;
   /** Sends a start that got no answer again, with the same reference (the Idempotency-Key). */
   retryStart(): Promise<Run>;
   /** QUBE_WEBHOOK_URL/runs/<id>. */
   webhookUrl(): string;
   ended(): boolean;
   failed(): boolean;
+  /** A start QuBe Sync refused because the connection is standard: not ended; retryStart sends it once upgraded. */
+  realtimeRequired(): boolean;
   /** Cancelled, or completed on a "cancelled" outcome. */
   cancelled(): boolean;
   /** Still "starting" a minute after it was written. */
@@ -644,6 +758,7 @@ export declare class Run implements RunRow {
   reasonText(messages?: Readonly<Record<string, string>>): string | null;
   cancelReasonText(messages?: Readonly<Record<string, string>>): string;
   errorMessage(messages?: Readonly<Record<string, string>>): string | null;
+  /** What to do about the error: its hint (or an older error's detail), when it says more than its message. */
   errorDetail(): string | null;
   openQuestion(): QubePrompt | null;
 }
@@ -712,7 +827,10 @@ export declare class Operation<R extends QubeRecord = QubeRecord> {
    */
   static start<R extends QubeRecord>(this: new (record: R, run: Run) => Operation<R>, record: R, connection: Connection | ConnectionRow): Promise<Run>;
   /** Sends a start that got no answer again, with the same reference; a run already answered is returned as it is. */
+  /** A start that got no answer, or one refused as realtime_required, sent again with the same reference. */
   static retryStart(run: Run): Promise<Run>;
+  /** "starting" and "realtime_required". */
+  static RETRYABLE_STATES: readonly string[];
   /** Your record, by the id its run keeps. Leave it out to use the findRecord setting. */
   static findRecord(id: string): Promise<any>;
   /** The run's record: findRecord when written, else the findRecord setting's. */
@@ -743,12 +861,28 @@ export declare class Operation<R extends QubeRecord = QubeRecord> {
   /** Links each reference an ending carries to the record your function returns for it (null skips it). */
   linkReferences(event: WorkflowRunEvent | { output?: unknown }, recordFor: (path: string, entry: QubeReference) => Awaitable<QubeRecord | null | undefined>): Promise<QuickbooksRecordRow[]>;
   /** Forgets the question once answered, unless the run has asked another since; taken: QuBe Sync took the answer, so the run is running again. */
-  answered(token: string, options?: { taken?: boolean }): Promise<void>;
+  /** taken: QuBe Sync has the answer, so the run reads as running ("cancelling" with cancelling, for a cancel) until its next event. */
+  answered(token: string, options?: { taken?: boolean; cancelling?: boolean }): Promise<void>;
   /** When this connection's last completed run of the operation's workflow started, or null: a sync's since. */
   lastSyncedAt(): Promise<Date | null>;
   /** The value without its null and undefined values, at every depth: typed as WithoutNils<T>. */
   withoutNils<T>(value: T): WithoutNils<T>;
   logEvent(event: QubeEvent): void;
+}
+
+/** What ConnectionEvents#linksChecked gets after each batch of a link check. */
+export interface LinksChecked {
+  kind: string;
+  /** relinked + review. */
+  found: number;
+  /** Found with the same name (or kept without one): current again. */
+  relinked: QuickbooksRecordRow[];
+  /** Found under another name: ask the customer, then confirmLink or rejectLink each link. */
+  review: Array<{ link: QuickbooksRecordRow; record: any; oldName: string | null; newName: string }>;
+  /** Not found: kept unused. Review a missing transaction before it's sent again. */
+  missing: QuickbooksRecordRow[];
+  /** The connection's links still stale, any kind: 0 once every check is done. */
+  staleLeft: number;
 }
 
 /** A connection's own events. Your connectionEvents class extends it. */
@@ -766,6 +900,10 @@ export declare class ConnectionEvents {
   setupCancelled(event: ConnectionEvent): Promise<void>;
   stalled(event: ConnectionEvent): Promise<void>;
   resumed(event: ConnectionEvent): Promise<void>;
+  /** They chose "Use a different company file": its links are stale (unused) until checked on connected. */
+  companyFileChanged(event: ConnectionEvent): Promise<void>;
+  /** A batch of its stale links of kind was looked up on the new file. Logs by default. */
+  linksChecked(result: LinksChecked): Promise<void>;
   /** The account disconnected it: delete your rows that point at it, through this.store. In the transaction that deletes it. */
   disconnected(): Promise<void>;
   logEvent(event: QubeEvent): void;
@@ -846,6 +984,35 @@ export declare class PlainRequest<R extends QubeRecord = QubeRecord> {
   logEvent(event: RequestEvent): void;
 }
 
+/**
+ * Checks a connection's stale links on the company file it opens now: a plain request per kind, by up to BATCH ListIDs or
+ * TxnIDs. Found with the same name: kept; under another name: held for review; not found: kept as missing. The kit runs it on
+ * connection.connected; Connection#checkStaleLinks starts it by hand.
+ */
+export declare class LinkCheck extends PlainRequest<Connection> {
+  static SLUG_PREFIX: string;
+  static BATCH: number;
+  /** How long after a check ended (or a queue got no answer) a held record queues it again. */
+  static RETRY_AFTER_MS: number;
+  /** How long a check QuBe Sync took may go unanswered before a held record counts it failed. */
+  static NO_ANSWER_AFTER_MS: number;
+  /** Failed checks of a kind since the last company file change before its links are kept as missing. */
+  static MAX_ATTEMPTS: number;
+  static FAILED_STATES: readonly string[];
+  static giveUpIfExhausted(connection: Connection, kind: string): Promise<boolean>;
+  static keepMissing(connection: Connection, kind: string): Promise<void>;
+  static kind: string;
+  /** "list_id" or "txn_id": what kind's query looks records up by (the operations index's idParam), or null. */
+  static idParam(kind: string): "list_id" | "txn_id" | null;
+  /** Refusals QuBe Sync will give again for a check: 400, 404 and 422. */
+  static LASTING_REFUSALS: readonly number[];
+  static start(connection: Connection): Promise<QueuedRequest[]>;
+  static revive(connection: Connection, kinds: readonly string[]): Promise<void>;
+  /** The check class for one kind. */
+  static for(kind: string): typeof LinkCheck;
+  static forSlug(slug: string): typeof LinkCheck | null;
+}
+
 /** Deletes ended runs and requests older than the pruneRunsAfter setting (never within a day). Does nothing until it's set. */
 export declare function pruneRuns(options?: { now?: Date }): Promise<{ runs: number; requests: number }>;
 
@@ -886,6 +1053,8 @@ export interface Redirect {
 export interface BackToPage {
   status: 303;
   error?: string;
+  /** A refused answer (answerQuestion's 422), for renderQuestion's refusal option. */
+  refusal?: QuestionRefusal;
 }
 
 /**
@@ -898,7 +1067,13 @@ export declare function connectQuickbooks(input: {
   name?: string | null;
   another?: boolean;
   simulated?: boolean;
-}): Promise<Redirect | { status: 303 } | { status: 401 | 404 }>;
+  /** "realtime" or "standard"; default the connectionType setting. Any other answers 422. */
+  type?: string | null;
+}): Promise<Redirect | { status: 303 } | { status: 401 | 404 | 422 }>;
+/** POST quickbooks/connections/:id/company_file: to QuBe Sync's page for switching it to another company file. 404 for a simulated one. */
+export declare function switchCompanyFile(input: { request: any; id: RowId }): Promise<Redirect | { status: 401 | 404 }>;
+/** POST quickbooks/connections/:id/links/:linkId/confirm or /reject: a link under review settled, back to the page. */
+export declare function settleLink(input: { request: any; id: RowId; linkId: RowId; how: "confirm" | "reject" }): Promise<BackToPage | { status: 401 | 404 }>;
 /** POST quickbooks/connections/:id/onboarding: one of the account's connections back through setup. */
 export declare function resendOnboarding(input: { request: any; id: RowId }): Promise<Redirect | { status: 401 | 404 }>;
 /** DELETE quickbooks/connections/:id: QuBe Sync's connection, then the row with everything kept against it. */
@@ -910,6 +1085,8 @@ export declare const RUNS_GOING: string;
 export declare const DISCONNECT_NO_ANSWER: string;
 
 export declare const QUESTION_CHANGED: string;
+/** QuBe Sync said the question was answered or asked again since (a 409 or 400): the run reads as running. */
+export declare const MOVED_ON: string;
 export declare const NOT_STARTING: string;
 /** redeliver's message key for a run that doesn't look stuck. */
 export declare const NOT_QUIET: string;
@@ -957,12 +1134,12 @@ export type UiPiece =
   | "question" | "message" | "details" | "choice" | "choice_detail" | "choice_description" | "field" | "label" | "input" | "select" | "checkbox"
   | "button" | "button_secondary" | "search" | "search_results" | "search_result" | "status" | "summary" | "detail" | "error"
   | "rows" | "row" | "row_header" | "segmented" | "segment" | "row_fields" | "use_for_all" | "stall"
-  | "picks" | "pick" | "pick_detail" | "pick_action" | "reason" | "button_ghost" | "choice_footer" | "choice_divider";
+  | "picks" | "pick" | "pick_detail" | "pick_action" | "reason" | "button_ghost" | "choice_footer" | "choice_divider" | "choice_actions";
 
 export type UiClasses = Partial<Record<UiPiece, string | readonly string[]>>;
 
 export type PieceName =
-  | "question" | "message" | "details" | "picks" | "pick" | "choice" | "footer" | "field"
+  | "question" | "message" | "details" | "picks" | "pick" | "choice" | "submit" | "exit_button" | "footer" | "disclosure" | "inline_search" | "field"
   | "fields/text" | "fields/number" | "fields/boolean" | "fields/select" | "fields/search" | "fields/rows"
   | "rows/row" | "rows/cell" | "rows/segmented"
   | "run_status/status" | "run_status/summary" | "run_status/detail" | "run_status/stall" | "run_status/retry" | "run_status/redeliver"
@@ -988,6 +1165,12 @@ export interface PieceContext {
   rows?: RowsView;
   /** field: the control's HTML. */
   control?: string;
+  /** choice: the exits whose buttons join its button row. */
+  exits?: ChoiceView[];
+  /** choice: the hidden form alone, for a button elsewhere to submit. */
+  detached?: boolean;
+  /** error: its id (a refusal's, which refused fields point at). */
+  id?: string | null;
   [local: string]: unknown;
 }
 
@@ -1026,9 +1209,26 @@ export interface OptionView {
   label: string;
 }
 
+/** A refused answer kept for the page (takeRefusal): shown in its question, with what was typed. */
+export interface QuestionRefusal {
+  token: string;
+  choice: string;
+  message: string;
+  /** What was typed in the choice's text, number, boolean and select fields, by name (none over 1,000 characters in all). */
+  values: Record<string, string>;
+}
+
+export type ChoiceRole = "pick" | "search" | "decline" | "cancel" | "answer";
+
 export declare class QuestionView {
-  static fromRun(run: Run | null | undefined, options?: { urls?: Urls; error?: string | null }): QuestionView | null;
-  constructor(prompt: QubePrompt, options: { actionUrl: string; searchUrl: string; error?: string | null });
+  static fromRun(
+    run: Run | null | undefined,
+    options?: { urls?: Urls; error?: string | null; refusal?: QuestionRefusal | null; messages?: Readonly<Record<string, string>> }
+  ): QuestionView | null;
+  constructor(
+    prompt: QubePrompt,
+    options: { actionUrl: string; searchUrl: string; error?: string | null; refusal?: QuestionRefusal | null; messages?: Readonly<Record<string, string>> }
+  );
   readonly prompt: QubePrompt;
   readonly message: string;
   readonly token: string;
@@ -1036,28 +1236,88 @@ export declare class QuestionView {
   readonly choices: ChoiceView[];
   readonly actionUrl: string;
   readonly searchUrl: string;
-  /** A refusal to show above it, or null. */
+  /** A refusal to show above it (the refusal's message when it's this question's), or null. */
   readonly error: string | null;
+  /** The refused choice's id, when the refusal is this question's. */
+  readonly refusedChoice: string | null;
+  readonly refusedValues: Record<string, string>;
+  /** The offered records, a slot per search box (PickedView), then the rest. */
   readonly picks: ChoiceView[];
   readonly forms: ChoiceView[];
+  /** A search beside offered records: its box under them. */
+  readonly searches: ChoiceView[];
+  /** A decline beside offered records with no row of its own: a button just under them. */
+  readonly alongside: ChoiceView[];
+  /** The forms after a promoted row (a name clash's rename), behind "or <its label>…". */
+  readonly disclosed: ChoiceView[];
+  /** Cancel last. */
   readonly exits: ChoiceView[];
   /** Neither picks nor forms: one row, the first choice primary. */
   readonly plain: boolean;
+  /** The one form whose button row also holds the exits, or null. */
+  readonly joinedForm: ChoiceView | null;
+  readonly offeredCount: number;
+  /** Whether QuBe Sync said each choice's role. */
+  readonly roles: boolean;
+  readonly matches: boolean;
+  /** The refusal message's id, which a refused choice's fields point at. */
+  readonly errorId: string;
+  divided(choice: ChoiceView, n: number): boolean;
+  midSentence(label: string): string;
+  /** One of the kit's words for this question (question.<key>). */
+  uiText(key: string, vars?: Record<string, unknown>): string;
+}
+
+export interface FactView {
+  label: string;
+  value: string;
 }
 
 export declare class ChoiceView {
   readonly id: string;
+  /** QuBe Sync's role for it, or null when the prompt has none. */
+  readonly role: ChoiceRole | null;
   readonly label: string;
+  /** A choice about one record: its name, button, lines and facts. */
+  readonly title: string | null;
+  readonly action: string | null;
+  readonly lines: string[];
+  readonly facts: FactView[];
   readonly detail: string | null;
   readonly description: string | null;
   readonly index: number;
   readonly actionUrl: string;
+  readonly token: string;
   readonly fields: FieldView[];
   readonly kind: "pick" | "form" | "exit";
   readonly style: "primary" | "secondary" | "ghost" | null;
+  /** Its answer was just refused: its fields are marked invalid. */
+  readonly refused: boolean;
+  readonly cancel: boolean;
   /** cancel. */
   readonly secondary: boolean;
   readonly buttonPiece: "button" | "button_secondary" | "button_ghost";
+  readonly formId: string;
+  readonly labelId: string;
+  /** A rows field among its fields (it needs the behaviour script). */
+  readonly hasRows: boolean;
+  /** A search's submit, hidden until a match is picked. */
+  readonly waitsForPick: boolean;
+  /** It says what it is as a row (title, action, lines or facts). */
+  readonly row: boolean;
+  /** The hidden data[...] inputs its pick posts. */
+  readonly data: Record<string, string>;
+  /** A slot the script fills (a search box's picked match). */
+  readonly slot: boolean;
+  /** A text's parts, split on " · ", each but the last ending in " ·". */
+  detailParts(text?: string | null): string[];
+  arrange(kind: "pick" | "form" | "exit", style: "primary" | "secondary" | "ghost" | null): void;
+}
+
+/** The row a search box under offered records shows its picked match in. */
+export declare class PickedView extends ChoiceView {
+  constructor(search: ChoiceView);
+  readonly search: ChoiceView;
 }
 
 export declare class FieldView {
@@ -1067,6 +1327,7 @@ export declare class FieldView {
   readonly domId: string | null;
   readonly type: "text" | "number" | "boolean" | "select" | "search" | "rows";
   readonly label: string;
+  /** False for a search box under offered records. */
   readonly required: boolean;
   readonly options: OptionView[];
   /** A search's record kind. */
@@ -1078,12 +1339,25 @@ export declare class FieldView {
   readonly rows: RowsView | null;
   readonly context: "choice" | "cell";
   readonly disabled: boolean;
+  /** What it starts with: a column's default, or what a refused answer had. */
+  readonly value: unknown;
+  /** The refusal's id, when it's in a refused answer. */
+  readonly errorId: string | null;
+  /** A search box under offered records. */
+  readonly inline: boolean;
+  /** "Search QuickBooks…" for an inline search box, else null. */
+  readonly placeholder: string | null;
+  /** Its label says "(optional)": not required, not a checkbox or a rows field. */
+  readonly optional: boolean;
+  readonly invalid: boolean;
+  readonly ariaInvalid: Record<string, string>;
   /** "fields/<type>". */
   readonly piece: PieceName;
   readonly cell: boolean;
   readonly labelled: boolean;
   readonly data: Record<string, string>;
   readonly segmented: boolean;
+  markInline(): void;
 }
 
 export declare class RowsView {
@@ -1095,6 +1369,7 @@ export declare class RowsView {
   readonly rows: RowView[];
   /** The column "Set all to:" sets, or null. */
   readonly setAll: FieldView | null;
+  uiText(key: string, vars?: Record<string, unknown>): string;
 }
 
 export declare class RowView {
@@ -1103,6 +1378,8 @@ export declare class RowView {
   readonly detail: string | null;
   readonly values: Record<string, unknown>;
   readonly valuesJson: string;
+  /** Its columns' defaults (one of each enum's values), which start chosen. */
+  readonly defaults: Record<string, unknown>;
   readonly index: number;
   readonly cells: CellView[];
   readonly segmentedCells: CellView[];
@@ -1140,6 +1417,10 @@ export declare class RunStatusView {
   /** The stalled connection's reason ("not_checking_in", "quickbooks_unavailable", ...) while a sending status waits on it. */
   readonly stall: string | null;
   readonly stallText: string | null;
+  /** An ended run's sentence (QuBe Sync's headline), when reason doesn't already say why. */
+  readonly headline: string | null;
+  /** Completed with errors: cssClass has qube-run-with-errors. */
+  readonly withErrors: boolean;
   readonly visible: boolean;
   readonly cssClass: string;
 }
@@ -1162,6 +1443,8 @@ export interface RenderOptions {
 }
 
 export interface RenderQuestionOptions extends RenderOptions {
+  /** A refused answer (takeRefusal's): shown in its question, the choice's fields filled and marked invalid. */
+  refusal?: QuestionRefusal | null;
   /** Unused: the question has no inline script now (renderAssets has the script's tag). */
   nonce?: string | null;
 }
@@ -1180,6 +1463,11 @@ export declare function renderQuestion(run: Run | SyncStatus | null | undefined,
  * unconfirmed start ("Try sending again"); "" when not sent. A bare Run is read without its link.
  */
 export declare function renderRunStatus(status: SyncStatus | Run | null | undefined, options?: RenderRunStatusOptions): string;
+/** A set-up connection's "Set up QuickBooks again" and (unless simulated) "Use a different company file" forms; "" while it isn't set up. mount: where connect() is mounted. */
+export declare function renderManageConnection(connection: Connection | null | undefined, options?: RenderOptions): string;
+/** A connection's links under review (the oldest REVIEW_LINKS_SHOWN), each with "Same record" and "Not the same"; "" with none. */
+export declare function renderReviewLinks(connection: Connection | null | undefined, options?: RenderOptions & { label?: (record: any) => string }): Promise<string>;
+export declare const REVIEW_LINKS_SHOWN: number;
 /** The behaviour script's tag (deferred), and with stylesheet: true the stylesheet's, served under mount by questions(). */
 export declare function renderAssets(options?: { mount?: string; stylesheet?: boolean; nonce?: string | null }): string;
 export declare function escapeHtml(value: unknown): string;

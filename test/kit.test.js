@@ -315,6 +315,11 @@ describe("kit: Connection", () => {
 });
 
 describe("kit: adopting QuBe Sync's connection for a row without a qubeId", () => {
+  async function row0() {
+    reset();
+    return (await kit.Connection.create(tables.Account.add())).update({ qubeId: "conn-q-1" });
+  }
+
   async function row(fields = {}) {
     reset();
     const made = await kit.Connection.create(tables.Account.add(), fields);
@@ -327,6 +332,32 @@ describe("kit: adopting QuBe Sync's connection for a row without a qubeId", () =
     assert.strictEqual(await connection.adoptQubeConnection(), "conn-q-lost");
     assert.strictEqual((await kit.Connection.get(connection.id)).qubeId, "conn-q-lost");
     assert.deepStrictEqual([fake.received[0].method, fake.received[0].path], ["GET", "/api/v2/connections"]);
+  });
+
+  it("keeps the adopted connection's type, as qube_rails does", async () => {
+    const connection = await row();
+    assert.strictEqual(connection.connectionType, "realtime"); // the column's default
+    answer(data([qubeConnectionFor(connection, { type: "standard" })]));
+    await connection.adoptQubeConnection();
+    assert.strictEqual((await kit.Connection.get(connection.id)).connectionType, "standard");
+  });
+
+  it("refreshType with remember never writes revision 0 over a revision an event applied since it was loaded", async () => {
+    const row = await row0();
+    const loaded = await kit.Connection.get(row.id);
+    await row.update({ revision: 6 }); // an event, applied meanwhile
+    answer(data({ id: "conn-q-1", type: "realtime" }));
+    await loaded.refreshType({ remember: true });
+    assert.strictEqual((await kit.Connection.get(row.id)).revision, 6);
+  });
+
+  it("refreshType reads the type from QuBe Sync, and throws NotConnected for a row QuBe Sync never made", async () => {
+    const connection = await row();
+    await assert.rejects(connection.refreshType(), kit.NotConnected);
+    await connection.update({ qubeId: "conn-q-1" });
+    answer(data({ id: "conn-q-1", type: "standard" }));
+    assert.strictEqual(await connection.refreshType(), "standard");
+    assert.strictEqual((await kit.Connection.get(connection.id)).connectionType, "standard");
   });
 
   it("skips a connection made before the row (a row id used again)", async () => {
@@ -495,6 +526,29 @@ describe("kit: a connection's events", () => {
 });
 
 describe("kit: a run's events", () => {
+  it("keeps each event's headline, clears cancelUrl once the run ends, and shows an ended run's headline in its status", async () => {
+    reset();
+    const { run } = await fixtures();
+    await run.update({ cancelUrl: "https://qubesync.com/cancel" });
+    let after = await runEvent(run, "workflow_run.awaiting_input", { revision: 2 });
+    assert.strictEqual(after.headline, "QuickBooks has no customer named exactly “Riverbend”.");
+    assert.strictEqual(after.cancelUrl, "https://qubesync.com/cancel");
+    after = await runEvent(run, "workflow_run.completed", { revision: 4 });
+    assert.deepStrictEqual([after.headline, after.cancelUrl], ["ensure_customer ended: used existing.", null]);
+    const html = kit.renderRunStatus(after);
+    assert.ok(html.includes(`<p class="qube-run-headline">ensure_customer ended: used existing.</p>`));
+  });
+
+  it("reads an outcome with errors as done with errors", async () => {
+    reset();
+    const { run } = await fixtures();
+    const after = await runEvent(run, "workflow_run.completed", { revision: 4, outcome: "pushed_with_errors" });
+    assert.strictEqual(after.withErrors(), true);
+    assert.strictEqual(after.summaryText(), "Done, but some didn't go through");
+    assert.ok(kit.renderRunStatus(after).includes("qube-run-with-errors"));
+  });
+
+
   it("hands a completed run to ended with the record, the run and its connection, and keeps the ending on the run", async () => {
     reset();
     const { connection, invoice, run } = await fixtures();
@@ -806,16 +860,40 @@ describe("kit: Operation.start", () => {
     await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.APIError && err.status === 422);
     const run = await kit.Run.latestFor(invoice, "create_invoice");
     assert.strictEqual(run.state, "failed");
-    assert.deepStrictEqual([run.summaryText(), run.reasonText()], ["Couldn't sync", "It couldn't be sent."]);
+    assert.deepStrictEqual([run.summaryText(), run.reasonText()], ["Couldn't sync", "Code invalid_input; message bad."]);
+    assert.deepStrictEqual(run.error, { code: "refused", message: "code invalid_input; message bad", detail: "QuBe Sync refused the start (422)." });
+    assert.strictEqual(run.errorDetail(), "QuBe Sync refused the start (422).");
   });
 
-  it("throws RealtimeRequired, with QuBe Sync's detail, and marks the run failed, when the connection is standard", async () => {
+  it("throws RealtimeRequired, with QuBe Sync's detail, and keeps the run as realtime_required for Try sending again", async () => {
     reset();
     const { connection, invoice } = await unsent();
     const detail = "Workflows run on realtime connections. This connection is standard: upgrade it.";
     answer(apiError(422, { code: "realtime_required", detail }));
     await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.RealtimeRequired && err.message === detail);
-    assert.strictEqual((await kit.Run.latestFor(invoice, "create_invoice")).state, "failed");
+    const run = await kit.Run.latestFor(invoice, "create_invoice");
+    assert.deepStrictEqual([run.state, run.error, run.ended(), run.realtimeRequired()], ["realtime_required", { code: "realtime_required", detail }, false, true]);
+    assert.strictEqual(run.summaryText(), detail);
+    const sync = await connection.syncStatus(invoice, "create_invoice");
+    assert.deepStrictEqual([sync.status, sync.retry], ["failed", true]);
+    const html = kit.renderRunStatus(sync);
+    assert.ok(html.includes(`<form class="qube-retry-start-form" method="post" action="/qube/runs/${run.id}/retry_start">`));
+    assert.ok(html.includes(`<p class="qube-run-summary">${kit.escapeHtml(detail)}</p>`));
+
+    // Upgraded: starting again sends the same reference, and the run goes on.
+    answer(data({ id: "run-q-1", state: "running", links: { self: "r" } }, 201));
+    const again = await CreateInvoice.start(invoice, connection);
+    assert.deepStrictEqual([String(again.id), again.reused, again.state, again.error, again.qubeRunId], [String(run.id), true, "running", null, "run-q-1"]);
+    assert.strictEqual(fake.received[1].headers["idempotency-key"], run.reference);
+  });
+
+  it("throws RealtimeRequired before writing or sending anything when the connection is known to be standard", async () => {
+    reset();
+    const { connection, invoice } = await unsent();
+    await connection.update({ connectionType: "standard" });
+    await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.RealtimeRequired && /upgrade to realtime/.test(err.message));
+    assert.strictEqual(await kit.Run.latestFor(invoice, "create_invoice"), null);
+    assert.strictEqual(fake.received.length, 0);
   });
 
   it("marks the run failed when its input throws, before anything is sent", async () => {
@@ -951,7 +1029,7 @@ describe("kit: retryStart", () => {
     assert.deepStrictEqual([retried.qubeRunId, retried.state, retried.runUrl], ["run-q-1", "running", "r"]);
   });
 
-  it("throws RealtimeRequired and marks the run failed when the resent start is refused for a standard connection", async () => {
+  it("throws RealtimeRequired and keeps the run realtime_required when the resent start is refused for a standard connection", async () => {
     reset();
     const { connection, invoice } = await unsent();
     answer(apiError(500, "boom"));
@@ -959,7 +1037,21 @@ describe("kit: retryStart", () => {
     const run = await kit.Run.latestFor(invoice, "create_invoice");
     answer(apiError(422, { code: "realtime_required" }));
     await assert.rejects(run.retryStart(), (err) => err instanceof kit.RealtimeRequired && /this one is standard/.test(err.message));
-    assert.strictEqual((await kit.Run.latestFor(invoice, "create_invoice")).state, "failed");
+    const kept = await kit.Run.latestFor(invoice, "create_invoice");
+    assert.strictEqual(kept.state, "realtime_required");
+    // Sent again once upgraded: starting, its error gone.
+    answer(data({ id: "run-q-2", state: "running" }, 201));
+    const retried = await kept.retryStart();
+    assert.deepStrictEqual([retried.state, retried.error, retried.qubeRunId], ["running", null, "run-q-2"]);
+  });
+
+  it("won't send a realtime_required run again while the connection is known to be standard", async () => {
+    reset();
+    const { connection, run } = await fixtures();
+    await run.update({ state: "realtime_required", error: { code: "realtime_required", detail: "x" } });
+    await connection.update({ connectionType: "standard" });
+    await assert.rejects((await reload(run)).retryStart(), kit.RealtimeRequired);
+    assert.strictEqual(fake.received.length, 0);
   });
 
   it("returns a run already answered as it is, and refuses one that failed", async () => {
@@ -968,7 +1060,7 @@ describe("kit: retryStart", () => {
     await run.update({ qubeRunId: "run-q-1" });
     assert.strictEqual(await run.retryStart(), run);
     await run.update({ qubeRunId: null, state: "failed" });
-    await assert.rejects(run.retryStart(), /is failed: only a start that got no answer is sent again/);
+    await assert.rejects(run.retryStart(), /is failed: only a start that got no answer, or one refused as realtime_required, is sent again/);
     assert.strictEqual(fake.received.length, 0);
     kit.configure({ operations: { sync_customer: SyncCustomer } });
     await assert.rejects(run.retryStart(), kit.UnknownOperation);
@@ -1099,34 +1191,53 @@ describe("kit: Operation helpers", () => {
     assert.deepStrictEqual(await operation.quickbooksRef(customer, { kind: "customer", name: "Riverbend Electric" }), { list_id: "Q1" });
   });
 
-  it("linkReferences links each reference's record to the app record returned, by the record's own type, and skips the rest", async () => {
+  it("linkReferences links each record a records notification reports, by its paths and the record's own type, and skips the rest", async () => {
     reset();
     const { invoice, run } = await fixtures();
     const customer = tables.Customer.add();
     const item = tables.Customer.add();
     const event = {
       body: {},
-      output: {
-        references: {
-          customer_ref: { kind: "customer", outcome: "found", record: { type: "customer", list_id: "C1", edit_sequence: "5", full_name: "Riverbend" } },
-          "invoice_line_add.0.item_ref": { kind: "item", outcome: "found", record: { type: "item_service", list_id: "I1", full_name: "Labor" } },
-          "invoice_line_add.1.item_ref": { kind: "item", outcome: "not_found", record: null },
-          skipped_ref: { kind: "item", record: { type: "item_service", list_id: "I2" } },
-        },
+      name: "records",
+      data: {
+        records: [
+          { paths: ["customer_ref"], action: "found", kind: "customer", sent: false, record: { type: "customer", list_id: "C1", edit_sequence: "5", full_name: "Riverbend" } },
+          { paths: ["invoice_line_add.0.item_ref", "invoice_line_add.2.item_ref"], action: "added", kind: "item", sent: true, record: { type: "item_service", list_id: "I1", full_name: "Labor" } },
+          { paths: ["invoice_line_add.1.item_ref"], action: "missing", kind: "item", record: null },
+          { paths: ["skipped_ref"], kind: "item", record: { type: "item_service", list_id: "I2" } },
+        ],
       },
     };
     const operation = new CreateInvoice(invoice, run);
     const seen = [];
     const linked = await operation.linkReferences(event, (path, entry) => {
-      seen.push([path, entry.kind]);
+      seen.push([path, entry]);
       if (path === "customer_ref") return customer;
       if (path === "invoice_line_add.0.item_ref") return item;
       return null;
     });
-    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId]), [["customer", "C1"], ["item_service", "I1"]]);
-    assert.deepStrictEqual(seen.map((s) => s[0]), ["customer_ref", "invoice_line_add.0.item_ref", "skipped_ref"]);
+    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId, row.editSequence, row.name]), [["customer", "C1", "5", "Riverbend"], ["item_service", "I1", null, "Labor"]]);
+    assert.deepStrictEqual(seen.map((s) => s[0]), ["customer_ref", "invoice_line_add.0.item_ref", "invoice_line_add.2.item_ref", "skipped_ref"]);
+    assert.deepStrictEqual(seen[1][1], { list_id: "I1", type: "item_service", full_name: "Labor", kind: "item", action: "added", sent: true });
     assert.strictEqual(await run.connection.qbIdFor(item, { kind: "item" }), "I1");
     assert.deepStrictEqual(await operation.linkReferences({ output: null }, () => customer), []);
+  });
+
+  it("linkReferences links an ending's output.refs, and no longer reads output.references", async () => {
+    reset();
+    const { invoice, run } = await fixtures();
+    const customer = tables.Customer.add();
+    const operation = new CreateInvoice(invoice, run);
+    const refs = { body: {}, output: { refs: { customer_ref: { list_id: "C9", type: "customer" }, "lines.0.item_ref": { list_id: null, type: "item_service" } } } };
+    const seen = [];
+    const linked = await operation.linkReferences(refs, (path, entry) => {
+      seen.push([path, entry]);
+      return customer;
+    });
+    assert.deepStrictEqual(seen, [["customer_ref", { list_id: "C9", type: "customer" }]]);
+    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId]), [["customer", "C9"]]);
+    const old = { body: {}, output: { references: { customer_ref: { kind: "customer", record: { type: "customer", list_id: "C1" } } } } };
+    assert.deepStrictEqual(await operation.linkReferences(old, () => customer), []);
   });
 
   it("withoutNils drops null values at every depth, for a mapped operation's input", () => {
@@ -1234,7 +1345,9 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     const action = `/app/qube/questions/runs/${run.id}`;
     assert.ok(!html.includes("<b>"));
     assert.ok(!html.includes("<script"));
-    assert.ok(html.includes(`<section class="qube-question" data-qube-question="tok">`));
+    assert.ok(html.includes(`<section class="qube-question" data-qube-question="tok" data-qube-button-class="" data-qube-button-secondary-class="">`));
+    assert.ok(html.includes(`<label for="qube-tok-1-why" class="qube-label">why <span class="qube-optional">(optional)</span></label>`));
+    assert.ok(html.includes(`<label for="qube-tok-1-b" class="qube-label">b</label>`)); // a checkbox never says optional
     assert.ok(html.includes("Which &lt;b&gt;&quot;customer&quot;&lt;/b&gt;?"));
     assert.ok(html.includes(`<th scope="row">Name &amp; co</th><td>&lt;script&gt;x&lt;/script&gt;</td>`));
     assert.strictEqual(html.split(`method="post" action="${action}"`).length - 1, 2);
@@ -1256,7 +1369,7 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     const choices = [{ id: "go", label: "Go", fields: [{ name: "kind", type: "string", required: true, enum: [{ value: "a", label: "A <1>" }, { value: "b" }] }] }];
     await run.update({ question: { token: "tok", message: "Which?", choices } });
     const html = kit.renderQuestion(run);
-    const select = `<select name="data[kind]" id="qube-tok-0-kind" required class="qube-select"><option value=""></option><option value="a">A &lt;1&gt;</option><option value="b">b</option></select>`;
+    const select = `<select name="data[kind]" id="qube-tok-0-kind" required class="qube-select"><option value="">Choose…</option><option value="a">A &lt;1&gt;</option><option value="b">b</option></select>`;
     assert.ok(html.includes(select));
     assert.ok(!html.includes("<script"));
   });
@@ -1302,7 +1415,11 @@ describe("kit: renderQuestion and renderRunStatus", () => {
       const html = kit.renderQuestion(run);
       const search = `/qube/questions/runs/${run.id}/search`;
       assert.ok(!html.includes("<table class=\"qube-rows"));
-      assert.ok(html.includes(`data-qube-rows data-qube-text-use-for-all="Use for all %{count}"`));
+      assert.ok(html.includes(`data-qube-rows data-qube-needs-script hidden data-qube-text-use-for-all-one="Use for the other record too" data-qube-text-use-for-all-other="Use for the other %{count} records too"`));
+      assert.ok(html.includes(`data-qube-text-step="%{position} of %{count}" data-qube-text-back="Back" data-qube-text-next="Next"`));
+      assert.ok(html.includes(`<noscript><p class="qube-error">Answering this needs JavaScript.`));
+      // The submit waits for the script, as the rows field does.
+      assert.ok(/<button type="submit" class="qube-choice-button" data-qube-button="primary" data-qube-needs-script hidden>/.test(html));
       const rowKeys = [...html.matchAll(/role="listitem" aria-labelledby="[^"]+" data-qube-row="([^"]+)"/g)].map((m) => m[1]);
       assert.deepStrictEqual(rowKeys, ["customer_ref", "invoice_line_add.0.item_ref", "invoice_line_add.1.item_ref"]);
       assert.ok(html.includes(`<span class="qube-row-label">Lone Star Supply</span><span class="qube-row-detail">Customer</span>`));
@@ -1395,9 +1512,46 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     reset();
     const { run } = await fixtures();
     assert.strictEqual(kit.renderRunStatus(null, { error: "<b>no</b>" }), `<p class="qube-error" role="alert">&lt;b&gt;no&lt;/b&gt;</p>`);
-    assert.ok(kit.renderRunStatus(run, { error: "Changed" }).startsWith(`<p class="qube-error" role="alert">Changed</p>\n<div class="qube-run-status`));
+    // Under the summary, inside the status.
+    assert.ok(/^<div class="qube-run-status[^>]*>\n<p class="qube-run-summary">[^<]*<\/p>\n<p class="qube-error" role="alert">Changed<\/p>/.test(kit.renderRunStatus(run, { error: "Changed" })));
     assert.strictEqual(kit.renderQuestion(run, { error: "Changed" }), `<p class="qube-error" role="alert">Changed</p>`);
     assert.strictEqual(kit.renderRunStatus(run, { error: null }).includes("qube-error"), false);
+  });
+
+  it("shows a failure's message and hint from the error object, and an ended run's headline when no reason says it", async () => {
+    reset();
+    const { invoice, connection } = await fixtures();
+    const status = async () => kit.renderRunStatus(await kit.SyncStatus.latest(invoice, "create_invoice"));
+    const later = async (fields) => {
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      return makeRun(invoice, connection, fields);
+    };
+    await later({ state: "failed", endedAt: new Date(), headline: "ensure_customer failed: A customer named Riverbend exists.", error: { code: 3100, type: "name_in_use", message: "A customer named Riverbend exists", quickbooks_message: "The name is already in use.", hint: "Rename one of them." } });
+    let html = await status();
+    assert.ok(html.includes(`<p class="qube-run-reason">A customer named Riverbend exists.</p>`));
+    assert.ok(html.includes(`<p class="qube-run-error-detail">Rename one of them.</p>`));
+    assert.ok(!html.includes("qube-run-headline")); // the reason says it
+
+    await later({ state: "completed", outcome: "pushed_with_errors", endedAt: new Date(), headline: "1 of 3 records failed; the others went through." });
+    html = await status();
+    assert.ok(html.includes("qube-run-with-errors"));
+    assert.ok(html.includes(`<p class="qube-run-summary">Done, but some didn&#39;t go through</p>`));
+    assert.ok(html.includes(`<p class="qube-run-headline">1 of 3 records failed; the others went through.</p>`));
+
+    await later({ state: "running", headline: "Not shown while it runs." });
+    assert.ok(!(await status()).includes("qube-run-headline"));
+  });
+
+  it("shows a start refused as realtime_required with QuBe Sync's detail, and offers to try it again", async () => {
+    reset();
+    const { invoice, run } = await fixtures();
+    const detail = "Workflows run on realtime connections, and this connection is standard.";
+    await run.update({ state: "realtime_required", error: { code: "realtime_required", detail } });
+    const html = kit.renderRunStatus(await kit.SyncStatus.latest(invoice, "create_invoice"));
+    assert.ok(/data-qube-sync-status="failed"/.test(html));
+    assert.ok(/class="[^"]*qube-run-realtime_required/.test(html));
+    assert.ok(html.includes(`<p class="qube-run-summary">${detail}</p>`));
+    assert.ok(html.includes(`<form class="qube-retry-start-form" method="post" action="/qube/runs/${run.id}/retry_start">`));
   });
 
   it("offers to try an unconfirmed start again, and only then", async () => {
@@ -1498,19 +1652,19 @@ describe("kit: sync status", () => {
     const id = connection.id;
     assert.strictEqual(
       connection.inQuickbooksSql("invoices", { recordType: "Invoice" }),
-      `EXISTS (SELECT 1 FROM qube_quickbooks_records WHERE qube_quickbooks_records.connection_id = ${id} AND qube_quickbooks_records.record_type = 'Invoice' AND qube_quickbooks_records.record_id = CAST(invoices.id AS VARCHAR(255)))`
+      `EXISTS (SELECT 1 FROM qube_quickbooks_records WHERE qube_quickbooks_records.connection_id = ${id} AND qube_quickbooks_records.record_type = 'Invoice' AND qube_quickbooks_records.record_id = CAST(invoices.id AS VARCHAR(255)) AND qube_quickbooks_records.stale_since IS NULL AND qube_quickbooks_records.missing_since IS NULL AND qube_quickbooks_records.review_since IS NULL)`
     );
     assert.ok(connection.notInQuickbooksSql("i", { recordType: "Invoice", primaryKey: "uuid" }).startsWith("NOT EXISTS (SELECT 1 FROM qube_quickbooks_records WHERE"));
-    assert.ok(connection.notInQuickbooksSql("i", { recordType: "Invoice", primaryKey: "uuid" }).endsWith("= CAST(i.uuid AS VARCHAR(255)))"));
+    assert.ok(connection.notInQuickbooksSql("i", { recordType: "Invoice", primaryKey: "uuid" }).endsWith("= CAST(i.uuid AS VARCHAR(255)) AND qube_quickbooks_records.stale_since IS NULL AND qube_quickbooks_records.missing_since IS NULL AND qube_quickbooks_records.review_since IS NULL)"));
     assert.strictEqual(
       connection.needingAnswerSql("app.invoices", { recordType: "Invoice", operation: "create_invoice", dialect: "sqlite" }),
       `EXISTS (SELECT 1 FROM qube_runs WHERE qube_runs.connection_id = ${id} AND qube_runs.record_type = 'Invoice' AND qube_runs.record_id = CAST(app.invoices.id AS VARCHAR(255)) AND qube_runs.operation = 'create_invoice' AND qube_runs.state IN ('awaiting_input'))`
     );
     assert.ok(connection.sendingSql("invoices", { recordType: "Invoice", operation: "create_invoice" }).endsWith("qube_runs.state IN ('starting', 'running'))"));
-    assert.ok(connection.inQuickbooksSql("invoices", { recordType: "Invoice", dialect: "mysql" }).includes("= CAST(invoices.id AS CHAR))"));
+    assert.ok(connection.inQuickbooksSql("invoices", { recordType: "Invoice", dialect: "mysql" }).includes("= CAST(invoices.id AS CHAR) AND "));
     assert.ok(
       connection.inQuickbooksSql("invoices", { recordType: "Invoice", dialect: "mysql", collation: "utf8mb4_unicode_ci" }).includes(
-        "= CONVERT(CAST(invoices.id AS CHAR) USING utf8mb4) COLLATE utf8mb4_unicode_ci)"
+        "= CONVERT(CAST(invoices.id AS CHAR) USING utf8mb4) COLLATE utf8mb4_unicode_ci AND "
       )
     );
     for (const bad of [

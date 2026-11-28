@@ -18,6 +18,8 @@ const { SyncStatus } = require("./sync-status");
 const { Operation } = require("./operation");
 const { ConnectionEvents } = require("./connection-events");
 const { PlainRequest } = require("./request");
+const { LinkCheck } = require("./link-check");
+const { OldFileWork } = require("./old-file-work");
 const { pruneRuns } = require("./prune");
 const job = require("./job");
 const onboarding = require("./onboarding");
@@ -43,6 +45,9 @@ module.exports = {
   NotConfigured: errors.NotConfigured,
   UnknownOperation: errors.UnknownOperation,
   NotReady: errors.NotReady,
+  LinkBeingChecked: errors.LinkBeingChecked,
+  LinkNeedsReview: errors.LinkNeedsReview,
+  OldFileWorkPending: errors.OldFileWorkPending,
   NotConnected: errors.NotConnected,
   MissingReference: errors.MissingReference,
   StoreConflict: errors.StoreConflict,
@@ -52,6 +57,7 @@ module.exports = {
   memoryStore,
   STORE_METHODS: store.STORE_METHODS,
   STORE_COLUMNS: store.STORE_COLUMNS,
+  LINK_STATES: store.LINK_STATES,
   SCHEMA_PATH: path.join(__dirname, "schema.sql"),
   familyFor: store.familyFor,
   // The API
@@ -67,6 +73,8 @@ module.exports = {
   Operation,
   ConnectionEvents,
   PlainRequest,
+  LinkCheck,
+  OldFileWork,
   // Pruning
   pruneRuns,
   // The webhook endpoint and the job
@@ -79,11 +87,14 @@ module.exports = {
   // Onboarding
   connectQuickbooks: onboarding.connectQuickbooks,
   resendOnboarding: onboarding.resendOnboarding,
+  switchCompanyFile: onboarding.switchCompanyFile,
+  settleLink: onboarding.settleLink,
   disconnectQuickbooks: onboarding.disconnectQuickbooks,
   RUNS_GOING: onboarding.RUNS_GOING,
   DISCONNECT_NO_ANSWER: onboarding.DISCONNECT_NO_ANSWER,
   // Questions, the start retry and the redelivery
   QUESTION_CHANGED: questions.QUESTION_CHANGED,
+  MOVED_ON: questions.MOVED_ON,
   NOT_STARTING: questions.NOT_STARTING,
   NOT_QUIET: questions.NOT_QUIET,
   REDELIVERY_REFUSED: questions.REDELIVERY_REFUSED,
@@ -98,6 +109,9 @@ module.exports = {
   // HTML
   renderQuestion: render.renderQuestion,
   renderRunStatus: render.renderRunStatus,
+  renderManageConnection: render.renderManageConnection,
+  renderReviewLinks: render.renderReviewLinks,
+  REVIEW_LINKS_SHOWN: render.REVIEW_LINKS_SHOWN,
   renderAssets: render.renderAssets,
   escapeHtml: render.escapeHtml,
   QUESTION_SCRIPT_PATH: render.QUESTION_SCRIPT_PATH,
@@ -106,6 +120,7 @@ module.exports = {
   // The view-models (the pieces' contract) and the pieces
   QuestionView: views.QuestionView,
   ChoiceView: views.ChoiceView,
+  PickedView: views.PickedView,
   FieldView: views.FieldView,
   RowsView: views.RowsView,
   RowView: views.RowView,

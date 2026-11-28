@@ -167,6 +167,20 @@ export declare class ConnectionEvent extends Event {
   /** `connection.id`. */
   readonly connectionId: string | null;
   readonly stallReason: string | null;
+  /** `connection.connected`. */
+  readonly connected: boolean;
+  /** `connection.setup_cancelled`. */
+  readonly setupCancelled: boolean;
+  /** `connection.stalled`. */
+  readonly stalled: boolean;
+  /** `connection.resumed`. */
+  readonly resumed: boolean;
+  /**
+   * `connection.company_file_changed`: the customer switched the connection to another company file. Stop using the
+   * ListIDs/TxnIDs stored for it until they're checked on the new file, and treat it as not connected until
+   * `connection.connected` arrives again.
+   */
+  readonly companyFileChanged: boolean;
   /** The `delivery_id`. */
   readonly dedupeKey: string | null;
   /** True when `storedRevision` is null/undefined, else `revision > storedRevision`. */

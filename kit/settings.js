@@ -348,6 +348,8 @@ class Settings {
 
   /** The PlainRequest class for a slug, or null when none of your operations has it. */
   requestClass(slug) {
+    const check = require("./link-check").LinkCheck.forSlug(slug);
+    if (check) return check;
     const { PlainRequest } = require("./request");
     const found = this.#bySlug(slug);
     return found && found.prototype instanceof PlainRequest ? found : null;

@@ -54,6 +54,8 @@ export declare function storyboard(options?: RouterOptions<StoryboardOptions> | 
  * it to renderRunStatus or renderQuestion as error.
  */
 export declare function takeError(req: Request, res: Response): string | null;
+/** A refused answer the question route sent the user back with, taken once: pass it to renderQuestion's refusal option. */
+export declare function takeRefusal(req: Request, res: Response): import("../kit").QuestionRefusal | null;
 
 /** Back to the page the request came from (303), with error, if any, kept for takeError: for your own routes, such as a start button's. */
 export declare function redirectBack(req: Request, res: Response, error?: string | null): void;

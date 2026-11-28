@@ -3,15 +3,20 @@
 const { randomUUID } = require("crypto");
 
 const { client, isRefused } = require("./client");
+const { t } = require("./messages");
 const { APIError } = require("../client");
 const { NotConnected, RealtimeRequired } = require("./errors");
 const { withoutNils } = require("./mapping");
 const { Connection, Run, recordKey, blank } = require("./records");
+
+function oldFileWork() {
+  return require("./old-file-work").OldFileWork;
+}
 const { settings } = require("./settings");
 
 // The run fields the job writes once an event is applied: the run as of that event, and whatever
 // a handler changed on this.run.
-const RUN_EVENT_FIELDS = Object.freeze(["state", "outcome", "error", "cancelReason", "endedAt", "question", "links", "revision"]);
+const RUN_EVENT_FIELDS = Object.freeze(["state", "outcome", "error", "cancelReason", "endedAt", "question", "links", "revision", "headline", "cancelUrl"]);
 
 // One way your app starts a workflow, and what it does with that run's webhooks: subclass it once
 // per operation, in your app's quickbooks-desktop/, and list it in the operations setting by its
@@ -53,6 +58,12 @@ class Operation {
     }
 
     const on = connection instanceof Connection ? connection : new Connection(connection);
+    // Known to be standard (connectionType): nothing is written or sent.
+    if (on.standard()) throw new RealtimeRequired(t("status.realtime_required"));
+    // First, so a live old run is cancelled even while the record's links are checked.
+    const [type, id] = recordKey(record);
+    await oldFileWork().settleRun(await on.store.latestRun(type, id, String(this.slug), { connectionId: on.id }), on);
+    await on.waitForLinkCheck(record, this.name);
     const { row, reused, inputError } = await Operation.#claimRun.call(this, record, on);
     if (inputError) throw inputError;
 
@@ -69,8 +80,11 @@ class Operation {
   // threw, kept once the lock's transaction commits).
   static async #claimRun(record, connection) {
     const [type, id] = recordKey(record);
-    return connection.store.withConnectionLock(connection.id, async (tx) => {
+    return connection.store.withConnectionLock(connection.id, async (tx, locked) => {
+      const now = new Connection(locked || { ...connection }, tx); // as the row is now
       const going = await tx.latestRun(type, id, this.slug, { connectionId: connection.id });
+      // From before the change since start settled it: settled on the next try.
+      if (oldFileWork().old(going, now, "run")) oldFileWork().pending(going, "it's being settled");
       if (going && !Run.ENDED_STATES.includes(going.state)) return { row: going, reused: true };
 
       const fields = {
@@ -96,7 +110,7 @@ class Operation {
 
   // A reused run: its start sent again while QuBe Sync hasn't confirmed it, else as it is.
   static async #resume(run) {
-    if (run.state === "starting" && blank(run.qubeRunId)) return Operation.#sendStart.call(this, run, run.input);
+    if (Operation.RETRYABLE_STATES.includes(run.state) && blank(run.qubeRunId)) return this.retryStart(run);
     return run;
   }
 
@@ -105,16 +119,33 @@ class Operation {
   // start it took with the run that start made (201, Idempotent-Replayed: true) rather than
   // starting another, for as long as that run is kept (60 days after it ends); a start it never
   // took starts now. Resolves to the run; a run already answered is returned as it is.
+  // One refused as realtime_required is sent again too, once the connection is upgraded: QuBe Sync
+  // stored nothing for it.
   static async retryStart(run) {
     if (!blank(run.qubeRunId)) return run;
-    if (run.state !== "starting") {
-      throw new TypeError(`QuBe Sync: run ${run.id} is ${run.state}: only a start that got no answer is sent again`);
+    if (!Operation.RETRYABLE_STATES.includes(run.state)) {
+      throw new TypeError(`QuBe Sync: run ${run.id} is ${run.state}: only a start that got no answer, or one refused as realtime_required, is sent again`);
     }
+    // One from before its connection's company file change is never sent again: settled with QuBe
+    // Sync (OldFileWork) and the record started afresh, or OldFileWorkPending is thrown.
+    if (run.connection && run.connection.beforeCompanyFileChange(run)) return Operation.#startAfresh.call(this, run);
+    if (run.connection && run.connection.standard()) throw new RealtimeRequired(t("status.realtime_required"));
+    if (run.state === "realtime_required") await run.update({ state: "starting", error: null });
 
     return Operation.#sendStart.call(this, run, run.input);
   }
 
+  // An old file's unconfirmed start: settled with QuBe Sync, then the record started as it is now.
+  static async #startAfresh(run) {
+    const record = await this.recordFor(run);
+    if (record === null) throw new TypeError(`QuBe Sync: run ${run.id}'s ${run.recordType} ${run.recordId} is gone`);
+    await oldFileWork().settleRun(run, run.connection);
+    return this.start(record, run.connection);
+  }
+
   static async #sendStart(run, input) {
+    // OldFileWork's margin counts from the last send.
+    await run.update({ updatedAt: new Date() });
     let started;
     try {
       started = await client().startRun(run.connection.qubeId, this.workflow, input === null ? undefined : input, {
@@ -122,8 +153,13 @@ class Operation {
         webhookUrl: run.webhookUrl(),
       });
     } catch (err) {
-      if (Operation.#refused(err)) await Operation.#markFailed(run);
-      if (err instanceof APIError && err.code === "realtime_required") throw Operation.#realtimeRequired(err);
+      if (err instanceof APIError && err.status === 422 && err.code === "realtime_required") {
+        const refused = Operation.#realtimeRequired(err);
+        // Kept, not failed: retryStart sends it once the connection is upgraded.
+        await run.update({ state: "realtime_required", error: { code: "realtime_required", detail: refused.message } });
+        throw refused;
+      }
+      if (Operation.#refused(err)) await Operation.#markFailed(run, err);
       throw err;
     }
     await Operation.#recordStart(run, started !== null && typeof started === "object" ? started : {});
@@ -143,8 +179,10 @@ class Operation {
     );
   }
 
-  static async #markFailed(run) {
-    await run.update({ state: "failed" });
+  // Why it was refused, kept on the run: a sentence from the answer's body, and its status.
+  static async #markFailed(run, err) {
+    const refusal = { code: "refused", message: refusalMessage(err), detail: `QuBe Sync refused the start (${err.status}).` };
+    await run.update({ state: "failed", error: refusal });
   }
 
   // The run's id, links and state from QuBe Sync's answer. Its webhooks may have come first, so
@@ -152,7 +190,8 @@ class Operation {
   static async #recordStart(run, started) {
     const links = started.links !== null && typeof started.links === "object" ? started.links : {};
     const row = await run.store.withRunLock(run.id, (tx, locked) => {
-      const changes = { qubeRunId: started.id === undefined ? null : started.id, runUrl: links.run || null, cancelUrl: links.cancel || null };
+      // A WorkflowRun's link is self; a webhook's, run.
+      const changes = { qubeRunId: started.id === undefined ? null : started.id, runUrl: links.self || links.run || null, cancelUrl: links.cancel || null };
       if (locked.state === "starting" && started.state) changes.state = started.state;
       return tx.updateRun(run.id, changes);
     });
@@ -237,6 +276,7 @@ class Operation {
     // Outside the lock, the run is read through the store again.
     const { run, connection } = applied;
     this.run = new Run({ ...run }, base, connection ? new Connection(connection, base) : null);
+    if (this.run.connection && this.run.connection.beforeCompanyFileChange(this.run)) await oldFileWork().checkHeldLinks(this.run.connection);
   }
 
   // A question the run asks: kept whole on the run, with its links (where to answer it, and where
@@ -281,31 +321,23 @@ class Operation {
     return { full_name: name };
   }
 
-  // Links each QuickBooks record an ending carries (event.output.references, keyed by the input's
-  // path: "customer_ref", "invoice_line_add.0.item_ref") to the record of yours your function
-  // returns for it, on this run's connection, so the next run refers to it by id. The function
-  // gets the path and the entry (kind, outcome and record: the record's own list as "type", with
-  // list_id, edit_sequence and full_name) and returns your record, or null to skip it. An entry
-  // with no record (not found, or not reached before a cancel) is skipped. Works on an added
-  // ending and on a cancelled one, which can carry some. Resolves to the rows linked.
+  // Links each QuickBooks record a run reports to the record of yours your function returns for it,
+  // on this run's connection, so the next run refers to it by id. Two shapes carry them
+  // (add_transaction's): a "records" notification (data.records, each with paths, action, kind,
+  // sent and record) and an ending's output.refs ({ path: { list_id, type } }). The function gets
+  // the path ("customer_ref", "invoice_line_add.0.item_ref") and an entry (list_id, type, and from
+  // a notification kind, action, full_name, edit_sequence, sent) and returns your record, or null
+  // to skip it. Resolves to the rows linked.
   //   await this.linkReferences(event, (path, entry) => (path === "customer_ref" ? this.record.customer : null));
   async linkReferences(event, recordFor) {
-    const output = event.output !== undefined ? event.output : event.body && event.body.output;
-    const references = isObject(output) ? output.references : null;
-    if (!isObject(references)) return [];
-
     const linked = [];
-    for (const [path, entry] of Object.entries(references)) {
-      if (!isObject(entry) || !isObject(entry.record)) continue;
-
-      const found = entry.record;
-      if (blank(found.list_id)) continue;
-
+    for (const [path, entry] of linkable(event)) {
       const appRecord = await recordFor(path, entry);
       if (appRecord === null || appRecord === undefined) continue;
 
-      const kind = blank(found.type) ? entry.kind : found.type;
-      linked.push(await this.connection.link(appRecord, { kind, qbId: found.list_id, editSequence: found.edit_sequence, name: found.full_name }));
+      const kind = blank(entry.type) ? entry.kind : entry.type;
+      const row = await this.connection.link(appRecord, { kind, qbId: entry.list_id, editSequence: entry.edit_sequence, name: entry.full_name });
+      if (row) linked.push(row); // nothing inside holdingLinks
     }
     return linked;
   }
@@ -313,11 +345,13 @@ class Operation {
   // After your user's choice is in: the question is forgotten, unless the run has asked another
   // since (its token is the question's own). taken: QuBe Sync took the answer, so the run is
   // running again until its next webhook (which waits on the Web Connector's next poll).
-  async answered(token, { taken = false } = {}) {
+  // cancelling: the answer was its cancel, so it reads "Cancelling…" (state "cancelling", the
+  // kit's own) until the next event.
+  async answered(token, { taken = false, cancelling = false } = {}) {
     const row = await this.run.store.withRunLock(this.run.id, (tx, locked) => {
       const question = locked ? new Run(locked).openQuestion() : null;
       if (!question || question.token !== token) return locked;
-      return tx.updateRun(locked.id, { question: null, links: null, ...(taken ? { state: "running" } : {}) });
+      return tx.updateRun(locked.id, { question: null, links: null, ...(taken ? { state: cancelling ? "cancelling" : "running" } : {}) });
     });
     if (row) Object.assign(this.run, row);
   }
@@ -352,6 +386,20 @@ class Operation {
       return;
     }
 
+    if (event.type !== "notification" && event.type !== "workflow_run") return;
+
+    const connection = this.run.connection;
+    if (connection && connection.beforeCompanyFileChange(run)) {
+      // The old company file's: applied, and its handlers run, but it keeps no links or sync mark.
+      console.warn(`QuBe Sync: ${this.constructor.name} run ${run.id} was started before its connection's company file changed: ${event.event} keeps its links stale, to be checked, and no sync mark`);
+      await connection.holdingLinks(`run ${run.id} is the old company file's`, () => this.#applyEvent(event, tx, true));
+    } else {
+      await this.#applyEvent(event, tx, false);
+    }
+  }
+
+  async #applyEvent(event, tx, oldFile) {
+    const { run } = this;
     if (event.type === "notification") {
       // Taken once per delivery_id, its row written in this lock's transaction: the row and the
       // handler's writes commit together, or neither does.
@@ -359,7 +407,6 @@ class Operation {
       await tx.once(run.id, deliveryId, () => this.notification(event));
       return;
     }
-    if (event.type !== "workflow_run") return;
     // Applied already, or older than what was.
     if (!event.newerThan(run.revision)) return;
 
@@ -367,8 +414,10 @@ class Operation {
     // whatever the handler does: state, outcome, and a failure's error or a cancel's reason.
     run.state = event.runState || this.#runStateFor(event);
     run.outcome = event.outcome;
+    if (typeof event.headline === "string") run.headline = event.headline;
     if (Operation.#ended(event)) {
       run.endedAt = run.endedAt || new Date();
+      run.cancelUrl = null; // links.cancel works only until the run ends
       if (event.event === "workflow_run.failed") run.error = rawError(event);
       if (event.event === "workflow_run.cancelled") run.cancelReason = event.cancelReason;
     }
@@ -377,7 +426,7 @@ class Operation {
     if (asking) {
       await this.question(event);
     } else if (event.event === "workflow_run.completed") {
-      await tx.advanceSyncMark(run.connectionId, this.constructor.workflow, run.createdAt);
+      if (!oldFile) await tx.advanceSyncMark(run.connectionId, this.constructor.workflow, run.createdAt);
       await this.ended(event);
     } else if (Operation.#stopped(event)) {
       await this.failed(event);
@@ -443,9 +492,64 @@ function rawError(event) {
   return error === undefined ? null : error;
 }
 
+// The [path, entry] pairs linkReferences links, from a "records" notification or an ending.
+function linkable(event) {
+  const body = (event && event.body) || {};
+  const data = event.data !== undefined ? event.data : body.data;
+  const name = event.name !== undefined ? event.name : body.name;
+  if (name === "records" && isObject(data) && Array.isArray(data.records)) return linkableRecords(data.records);
+
+  const output = event.output !== undefined ? event.output : body.output;
+  const refs = isObject(output) ? output.refs : null;
+  if (!isObject(refs)) return [];
+  return Object.entries(refs)
+    .filter(([, entry]) => isObject(entry) && !blank(entry.list_id))
+    .map(([path, entry]) => [path, { list_id: entry.list_id, type: entry.type === undefined ? null : entry.type }]);
+}
+
+function linkableRecords(records) {
+  const pairs = [];
+  for (const entry of records) {
+    const found = isObject(entry) ? entry.record : null;
+    if (!isObject(found) || blank(found.list_id)) continue;
+    const shown = {};
+    for (const key of ["list_id", "type", "full_name", "edit_sequence"]) if (key in found) shown[key] = found[key];
+    for (const key of ["kind", "action", "sent"]) if (key in entry) shown[key] = entry[key];
+    for (const path of [].concat(entry.paths === undefined || entry.paths === null ? [] : entry.paths)) pairs.push([String(path), shown]);
+  }
+  return pairs;
+}
+
+// A sentence from a refusal's body: { errors: a sentence, { code, detail }, { field: [messages] } or
+// [{ path, message }] }, or { error: a sentence }.
+function refusalMessage(err) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(err.body || ""));
+  } catch (_error) {
+    parsed = null;
+  }
+  if (!isObject(parsed)) return t("status.not_started");
+  const text = refusalText("errors" in parsed ? parsed.errors : parsed.error);
+  return typeof text === "string" && text.trim() !== "" ? text.trim() : t("status.not_started");
+}
+
+function refusalText(errors) {
+  if (typeof errors === "string") return errors;
+  if (Array.isArray(errors)) return errors.map((e) => (isObject(e) ? [e.path, e.message].filter((v) => v !== undefined && v !== null).join(": ") : String(e))).join("; ");
+  if (!isObject(errors)) return null;
+  if (typeof errors.detail === "string") return errors.detail;
+  return Object.entries(errors)
+    .map(([field, messages]) => `${field.replace(/_/g, " ")} ${[].concat(messages).join(", ")}`)
+    .join("; ");
+}
+
 // A value as JSON reads it back (undefined as null).
 function asJson(value) {
   return value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
+
+// Starts retryStart sends again: one that got no answer, and one refused as realtime_required.
+Operation.RETRYABLE_STATES = Object.freeze(["starting", "realtime_required"]);
 
 module.exports = { Operation };

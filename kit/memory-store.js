@@ -7,10 +7,10 @@
 // would hand it. Everything is lost when the process ends: never use it in production.
 
 const { StoreConflict } = require("./errors");
-const { JSON_COLUMNS } = require("./store");
+const { JSON_COLUMNS, inLinkState } = require("./store");
 
 const TABLES = ["connections", "runs", "notifications", "quickbooksRecords", "syncMarks", "requests", "requestDeliveries"];
-const DATE_COLUMNS = ["createdAt", "updatedAt", "endedAt", "startedAt"];
+const DATE_COLUMNS = ["createdAt", "updatedAt", "endedAt", "startedAt", "staleSince", "missingSince", "reviewSince", "companyFileChangedAt"];
 // Tables whose rows have no updatedAt.
 const INSERT_ONLY = ["notifications", "requestDeliveries"];
 
@@ -181,7 +181,8 @@ class MemoryStore {
     const before = key === null ? null : this.#table(name).get(key);
     if (!before) return null;
     const { id: _id, createdAt: _createdAt, ...rest } = changes || {};
-    const kept = { ...before, ...stored({ ...rest, updatedAt: new Date() }) };
+    // The updatedAt it's given (a touch), else now.
+    const kept = { ...before, ...stored({ ...rest, updatedAt: rest.updatedAt instanceof Date ? rest.updatedAt : new Date() }) };
     this.#check(name, kept);
     this.#put(name, kept);
     return loaded(kept);
@@ -233,6 +234,7 @@ class MemoryStore {
 
   async createConnection(fields) {
     const { ownerType, ownerId, qubeId = null, name = null, status = "pending", stallReason = null, revision = null } = fields;
+    const { connectionType = "realtime", companyFileChangedAt = null, companyFileRevision = null } = fields;
     return this.#insert("connections", {
       ownerType: text(ownerType),
       ownerId: text(ownerId),
@@ -241,6 +243,9 @@ class MemoryStore {
       status,
       stallReason,
       revision,
+      connectionType,
+      companyFileChangedAt,
+      companyFileRevision,
     });
   }
 
@@ -282,6 +287,7 @@ class MemoryStore {
       links: null,
       runUrl: null,
       cancelUrl: null,
+      headline: null,
       ...rest,
     });
   }
@@ -319,18 +325,41 @@ class MemoryStore {
   // -------------------------------------------------------------------------
   // QuickBooks records
 
+  // where.state, when given, is one of LINK_STATES (kit/store.js).
   async findQuickbooksRecords(where, options) {
     const { limit } = options || {};
-    const keys = ["connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
-    const rows = [...this.#table("quickbooksRecords").values()]
-      .filter((row) => keys.every((key) => same(row[key], where[key])))
+    const rows = this.#matching(where)
       .sort((a, b) => a.id - b.id)
       .map(loaded);
     return limit === undefined ? rows : rows.slice(0, limit);
   }
 
+  #matching(where) {
+    const keys = ["id", "connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
+    return [...this.#table("quickbooksRecords").values()].filter(
+      (row) => keys.every((key) => same(row[key], where[key])) && (where.state === undefined || inLinkState(loaded(row), where.state))
+    );
+  }
+
+  async countQuickbooksRecords(where) {
+    return this.#matching(where).length;
+  }
+
+  // The distinct kinds of the rows where matches, sorted.
+  async quickbooksRecordKinds(where) {
+    return [...new Set(this.#matching(where).map((row) => row.kind))].sort();
+  }
+
+  // Writes changes to every row where matches (as findQuickbooksRecords takes it): how many.
+  async updateQuickbooksRecords(where, changes) {
+    const rows = this.#matching(where);
+    for (const row of rows) this.#update("quickbooksRecords", row.id, changes);
+    return rows.length;
+  }
+
   async createQuickbooksRecord(fields) {
     const { connectionId, kind, list, qbId, editSequence = null, name = null, recordType = null, recordId = null } = fields;
+    const { staleSince = null, missingSince = null, reviewSince = null, reviewName = null } = fields;
     return this.#insert("quickbooksRecords", {
       connectionId,
       kind,
@@ -340,6 +369,10 @@ class MemoryStore {
       name,
       recordType: text(recordType),
       recordId: text(recordId),
+      staleSince,
+      missingSince,
+      reviewSince,
+      reviewName,
     });
   }
 
@@ -371,10 +404,22 @@ class MemoryStore {
     return true;
   }
 
-  async hasWorkGoing(connectionId, { endedStates }) {
+  // ignoringOperationPrefix: requests whose operation starts with it don't count (the kit's link checks).
+  async hasWorkGoing(connectionId, { endedStates, ignoringOperationPrefix = null }) {
     const on = (row) => same(row.connectionId, connectionId);
     const runs = this.#rows("runs", (row) => on(row) && !endedStates.includes(row.state));
-    return runs.length > 0 || this.#rows("requests", (row) => on(row) && row.endedAt === null).length > 0;
+    const counted = (row) => !ignoringOperationPrefix || !String(row.operation).startsWith(ignoringOperationPrefix);
+    return runs.length > 0 || this.#rows("requests", (row) => on(row) && row.endedAt === null && counted(row)).length > 0;
+  }
+
+  // A connection's requests of an operation made at or after since (when given), newest first (id
+  // descending), at most limit.
+  async recentRequests({ connectionId, operation, since = null, limit }) {
+    const from = since ? new Date(since).getTime() : null;
+    return this.#rows("requests", (row) => same(row.connectionId, connectionId) && row.operation === String(operation) && (from === null || row.createdAt >= from))
+      .sort((a, b) => b.id - a.id)
+      .slice(0, limit)
+      .map(loaded);
   }
 
   async pruneRuns({ states, before, limit }) {
@@ -411,6 +456,13 @@ class MemoryStore {
   async getSyncMark(connectionId, workflow) {
     const [row] = this.#rows("syncMarks", (o) => same(o.connectionId, connectionId) && o.workflow === String(workflow));
     return loaded(row || null);
+  }
+
+  // Every mark of the connection (a company file change): how many.
+  async deleteSyncMarks(connectionId) {
+    const rows = this.#rows("syncMarks", (o) => same(o.connectionId, connectionId));
+    for (const row of rows) this.#remove("syncMarks", row.id);
+    return rows.length;
   }
 
   // Never moves it back.

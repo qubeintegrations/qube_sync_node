@@ -4,8 +4,8 @@
 // Generates operations/ from test/fixtures/operations.json, the QuickBooks
 // operations manifest qubesync.com serves at /libraries/operations.json:
 //
-//   operations/index.js        id -> method, path, params placement, paged, entity; the entity loaders;
-//                              DIGEST, the manifest's sha256
+//   operations/index.js        id -> method, path, params placement, paged, entity, idParam; the entity
+//                              loaders; DIGEST, the manifest's sha256 (index.d.ts, their types)
 //   operations/<entity>.js     one class per entity, a method per action
 //   operations/<entity>.d.ts   its params' types, with every field's description
 //   operations/types.d.ts      nested types more than one entity uses, and the method options
@@ -34,6 +34,13 @@ const CLIENT_MEMBERS = new Set([
   "eachRequest", "discardRequest", "request", "workflowTypes",
 ]);
 const ACTION_VERBS = { create: "Creates", update: "Updates", query: "Queries", delete: "Deletes", execute: "Runs" };
+
+// The id list a query takes: "list_id" or "txn_id", else null (and null for any other action).
+function idParam(op) {
+  if (op.action !== "query") return null;
+  const props = (op.params && op.params.properties) || {};
+  return ["list_id", "txn_id"].find((name) => props[name] && props[name].type === "array") || null;
+}
 
 // ---------------------------------------------------------------------------
 // Names
@@ -341,6 +348,7 @@ function generate(manifest, digest) {
       path: op.path.slice("/connections/{connection_id}/".length),
       paramsIn: op.params_in,
       paged: op.paged === true,
+      idParam: idParam(op),
     };
     const fields = Object.entries(entry).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(", ");
     index += `  ${JSON.stringify(op.id)}: Object.freeze({ ${fields} }),\n`;
@@ -353,6 +361,20 @@ function generate(manifest, digest) {
   }
   index += "});\n\nmodule.exports = { DIGEST, OPERATIONS, ENTITIES };\n";
   files.set("index.js", index);
+
+  // index.d.ts
+  let indexTypes = `${HEADER}\n\n`;
+  indexTypes += "/** How queue() and the entity methods send an operation. */\nexport interface OperationEntry {\n";
+  indexTypes += "  readonly entity: string;\n  readonly action: string;\n  readonly method: string;\n";
+  indexTypes += "  /** Relative to the connection. */\n  readonly path: string;\n";
+  indexTypes += '  readonly paramsIn: "body" | "query";\n  readonly paged: boolean;\n';
+  indexTypes += '  /** The id list a query looks records up by, else null (a query with neither, and every other action). */\n';
+  indexTypes += '  readonly idParam: "list_id" | "txn_id" | null;\n}\n\n';
+  indexTypes += "/** The sha256 of the operations.json these were generated from. */\nexport declare const DIGEST: string;\n";
+  indexTypes += "/** Every operation by id. */\nexport declare const OPERATIONS: Readonly<Record<string, OperationEntry>>;\n";
+  indexTypes += "/** The Client's entity accessors, each loading its module on first use. */\n";
+  indexTypes += "export declare const ENTITIES: Readonly<Record<string, () => unknown>>;\n";
+  files.set("index.d.ts", indexTypes);
 
   // types.d.ts
   let sharedTypes = `${HEADER}\n\n`;

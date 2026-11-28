@@ -2,9 +2,11 @@
 
 // Where one of your records stands with QuickBooks on one connection, for one operation, worked
 // out from the kit's rows (its runs and its link): never stored. The README's "Sync status" has
-// the rules.
+// the rules. A run made before the connection last changed company file (companyFileChangedAt)
+// counts as none, unless it completed and the record's link has checked out on the new file, or it
+// hasn't ended here (being settled with QuBe Sync: sending); a stale link counts as no link.
 
-const { Run, recordKey } = require("./records");
+const { Run, recordKey, only } = require("./records");
 const { t } = require("./messages");
 
 const STATUSES = Object.freeze(["not_sent", "sending", "needs_answer", "in_quickbooks", "done", "failed", "cancelled"]);
@@ -12,8 +14,14 @@ const STATUSES = Object.freeze(["not_sent", "sending", "needs_answer", "in_quick
 class SyncStatus {
   /** record's status on connection for operation (a slug). */
   static async for(connection, record, operation, { now = new Date() } = {}) {
-    const run = await connection.latestRun(record, operation);
+    let run = await connection.latestRun(record, operation);
     const link = await newestLink(connection, record);
+    if (run && beforeFileChange(run, connection)) {
+      // Not ended here: being settled with QuBe Sync (OldFileWork), so it's on its way, not unsent.
+      if (!run.ended()) return new SyncStatus("sending", run, link, now);
+      // Otherwise it counts once it completed and the record's link checked out on this file.
+      if (!(run.state === "completed" && link)) run = null;
+    }
     return new SyncStatus(statusOf(run, link), run, link, now);
   }
 
@@ -55,6 +63,8 @@ SyncStatus.STATUSES = STATUSES;
 
 // The newest word wins: a run going, a stop since the link, the link, a run done, nothing.
 function statusOf(run, link) {
+  // A start refused as realtime_required: failed whatever the link, until it's sent again.
+  if (run && run.realtimeRequired()) return "failed";
   if (run && !run.ended()) return run.state === "awaiting_input" ? "needs_answer" : "sending";
   if (stoppedSinceLink(run, link)) return run.cancelled() ? "cancelled" : "failed";
   if (link) return "in_quickbooks";
@@ -82,8 +92,14 @@ function time(value) {
 
 async function newestLink(connection, record) {
   const [type, id] = recordKey(record);
-  const rows = await connection.store.findQuickbooksRecords({ connectionId: connection.id, recordType: type, recordId: id });
+  const rows = only(await connection.store.findQuickbooksRecords({ connectionId: connection.id, recordType: type, recordId: id, state: "current" }), "current");
   return rows.reduce((newest, row) => (newest && isOlder(row, newest) ? newest : row), null);
+}
+
+// A run from before the customer switched the connection to another company file: the old file's.
+function beforeFileChange(run, connection) {
+  const changedAt = connection.companyFileChangedAt;
+  return changedAt !== null && changedAt !== undefined && time(run.createdAt) < time(changedAt);
 }
 
 function isOlder(row, than) {
@@ -149,13 +165,20 @@ function idLiteral(id) {
   return /^\d{1,19}$/.test(text) ? text : literal(text, "the connection's id");
 }
 
-/** records in table with a QuickBooks link on connection. */
+// Only current links count: not stale, missing or under review.
+const CURRENT_LINK = [
+  "qube_quickbooks_records.stale_since IS NULL",
+  "qube_quickbooks_records.missing_since IS NULL",
+  "qube_quickbooks_records.review_since IS NULL",
+];
+
+/** records in table with a current QuickBooks link on connection. */
 function inQuickbooksSql(connection, table, options) {
-  return scopeSql(connection, table, options, { from: "qube_quickbooks_records" });
+  return scopeSql(connection, table, options, { from: "qube_quickbooks_records", extra: CURRENT_LINK });
 }
 
 function notInQuickbooksSql(connection, table, options) {
-  return scopeSql(connection, table, options, { from: "qube_quickbooks_records", negate: true });
+  return scopeSql(connection, table, options, { from: "qube_quickbooks_records", extra: CURRENT_LINK, negate: true });
 }
 
 /** records whose run of options.operation on connection waits for your user's answer. */

@@ -104,6 +104,26 @@ describe("kit: disconnectQuickbooks", () => {
     assert.ok(await store().getConnection(connection.id));
   });
 
+  it("lets a connection go whose only run is a start refused as realtime_required, as qube_rails does", async () => {
+    reset();
+    const { account, connection, invoice } = await fixtures();
+    await makeRun(invoice, connection, { state: "realtime_required" });
+    support.answer({ status: 204 });
+    const result = await kit.disconnectQuickbooks({ request: { account }, id: connection.id });
+    assert.deepStrictEqual(result, { status: 303 });
+    assert.strictEqual(await store().getConnection(connection.id), null);
+  });
+
+  it("isn't held up by the kit's own link check", async () => {
+    reset();
+    const { account, connection } = await fixtures();
+    await store().createRequest({ connectionId: connection.id, operation: "qubesync.check_links:customer", recordType: "qube_connection", recordId: String(connection.id), reference: "check-1-x", state: "queued", qubeId: "q-1" });
+    support.answer({ status: 204 });
+    assert.deepStrictEqual(await kit.disconnectQuickbooks({ request: { account }, id: connection.id }), { status: 303 });
+    assert.strictEqual(await store().getConnection(connection.id), null);
+    assert.strictEqual(await store().getRequest(1), null);
+  });
+
   it("keeps everything and says so when QuBe Sync doesn't answer, and throws for anything else it answers", async () => {
     reset();
     const { account, connection } = await fixtures();

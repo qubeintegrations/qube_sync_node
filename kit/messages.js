@@ -10,14 +10,18 @@ const MESSAGES = deepFreeze({
     added: "Added to QuickBooks",
     done: "Done",
     done_with: "Done: %{outcome}",
+    done_with_errors: "Done, but some didn't go through",
+    realtime_required: "This company file's connection needs an upgrade to realtime before this can sync.",
     failed: "Couldn't sync",
     not_started: "it couldn't be sent",
     cancelled: "Cancelled",
     cancel_reason: "it was stopped before it finished",
+    company_file_changed: "its connection was switched to another company file",
     needs_answer: "Needs your answer",
     starting: "Sending to QuickBooks",
     unconfirmed: "Still waiting for QuickBooks",
     running: "Syncing with QuickBooks",
+    cancelling: "Cancelling…",
     quiet: "No update from QuickBooks for a while.",
     check_for_updates: "Check for updates",
     try_again: "Try sending again",
@@ -29,6 +33,16 @@ const MESSAGES = deepFreeze({
       other: "Syncing with QuickBooks has stopped for now. Check the computer with QuickBooks and its Web Connector.",
     },
   },
+  connection: {
+    set_up_again: "Set up QuickBooks again",
+    use_different_company_file: "Use a different company file",
+    review_links: {
+      intro: "This company file has these records under other names. Check whether each is still the same record.",
+      renamed: "%{record} “%{old_name}” is “%{new_name}” in QuickBooks now.",
+      same: "Same record",
+      not_same: "Not the same",
+    },
+  },
   errors: {
     not_starting: "This was already sent, so there's nothing to try again.",
     not_quiet: "This was updated recently. Check again in a few minutes.",
@@ -38,13 +52,25 @@ const MESSAGES = deepFreeze({
     disconnect_unreachable: "Couldn't reach QuickBooks' sync service just now. Try disconnecting again in a minute.",
     still_syncing: "Something is still syncing with this company file. Let it finish, or answer its question, then disconnect.",
     question_changed: "This question changed after the page loaded, so your answer wasn't sent. The page now shows the latest.",
+    question_moved_on: "This question was already answered or has changed, so your answer wasn't sent. If QuickBooks needs anything else, it will ask here.",
     answer_refused: "That answer couldn't be used. Check it and try again.",
     answer_refused_with: "That answer couldn't be used: %{detail}",
   },
   question: {
     set_all: "Set all to:",
     use_pick: "Use this one",
-    use_for_all: "Use for all %{count}",
+    choose: "Choose…",
+    optional: "(optional)",
+    needs_script: "Answering this needs JavaScript. Turn it on for this page, or answer from a browser that has it.",
+    // Plural: one or other by %{count}. A plain string for the key still works.
+    use_for_all: { one: "Use for the other record too", other: "Use for the other %{count} records too" },
+    used_for_all: { one: "Also filled in on the other record.", other: "Also filled in on the other %{count} records." },
+    search_changed: "This question has changed. Reload the page to see the latest.",
+    step: "%{position} of %{count}",
+    back: "Back",
+    next: "Next",
+    disclose_choice: "or %{label}…",
+    search_quickbooks: "Search QuickBooks…",
     or: "or",
     pick_a_match: "Pick one of the matches.",
     no_matches: "No matches",
@@ -68,6 +94,8 @@ function keysOf(node, prefix = "") {
 }
 
 const MESSAGE_KEYS = Object.freeze(keysOf(MESSAGES));
+// Keys whose English is { one, other }: key.one and key.other, or key itself for both.
+const PLURAL_KEYS = Object.freeze(MESSAGE_KEYS.filter((k) => k.endsWith(".one")).map((k) => k.slice(0, -".one".length)));
 
 /**
  * Your words for some keys, checked: nested ({ status: { running: "..." } }) or dotted
@@ -82,7 +110,7 @@ function checkMessages(messages, where = "messages") {
       const name = `${prefix}${key}`;
       if (isObject(value)) {
         walk(value, `${name}.`);
-      } else if (!MESSAGE_KEYS.includes(name)) {
+      } else if (!MESSAGE_KEYS.includes(name) && !PLURAL_KEYS.includes(name)) {
         throw new TypeError(`QuBe Sync: ${where} has no key ${JSON.stringify(name)}: it takes ${MESSAGE_KEYS.join(", ")}`);
       } else if (typeof value !== "string") {
         throw new TypeError(`QuBe Sync: ${where}.${name} must be a string`);
@@ -100,7 +128,13 @@ function checkMessages(messages, where = "messages") {
  * each %{name} filled from vars.
  */
 function message(key, vars, overrides) {
-  let text = overrides && Object.prototype.hasOwnProperty.call(overrides, key) ? overrides[key] : undefined;
+  const own = (name) => (overrides && Object.prototype.hasOwnProperty.call(overrides, name) ? overrides[name] : undefined);
+  if (PLURAL_KEYS.includes(key)) {
+    const form = vars && Number(vars.count) === 1 ? "one" : "other";
+    const plain = own(key);
+    return message(`${key}.${form}`, vars, plain === undefined || own(`${key}.${form}`) !== undefined ? overrides : { ...overrides, [`${key}.${form}`]: plain });
+  }
+  let text = own(key);
   if (text === undefined) {
     text = key.split(".").reduce((node, part) => (isObject(node) ? node[part] : undefined), MESSAGES);
     if (typeof text !== "string") throw new TypeError(`QuBe Sync: no message ${JSON.stringify(key)}`);
@@ -109,7 +143,7 @@ function message(key, vars, overrides) {
   return text.replace(/%\{(\w+)\}/g, (whole, name) => (vars[name] === undefined || vars[name] === null ? whole : String(vars[name])));
 }
 
-module.exports = { MESSAGES, MESSAGE_KEYS, checkMessages, message };
+module.exports = { MESSAGES, MESSAGE_KEYS, PLURAL_KEYS, checkMessages, message };
 
 /** The words for key, from the messages setting (and extra, checked flat words, over it), else English. */
 function t(key, vars, extra) {

@@ -1,11 +1,44 @@
 # Changelog
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-11-28
 
-For QuBe Sync's new workflow webhook shape, and request webhooks that may have been applied or come
-without their qbXML. One read changes: `WorkflowRunEvent#error` returns a `WorkflowRunError`
-instead of the body's raw value. It's a minor version because, before 1.0, a change to what a
-reader returns goes in the minor number.
+For QuBe Sync's new workflow webhook shape, request webhooks that may have been applied or come
+without their qbXML, and connections switched to another company file. One read changes:
+`WorkflowRunEvent#error` returns a `WorkflowRunError` instead of the body's raw value. It's a
+minor version because, before 1.0, a change to what a reader returns goes in the minor number; the
+kit's store contract grows too (below).
+
+**Before 0.4.0 serves any traffic**, an app on `qubesync/kit` adds these columns (README, "The
+store"; `schema.sql` has them) and gives its store `updateQuickbooksRecords(where, changes)`,
+`countQuickbooksRecords(where)`, `quickbooksRecordKinds(where)`, `recentRequests(where)`,
+`deleteSyncMarks(connectionId)`, `hasWorkGoing`'s `ignoringOperationPrefix`,
+and `findQuickbooksRecords`' `where.state` and `where.id` (an id that isn't one finds nothing);
+`updateRun` and `updateRequest` must write the `updatedAt` they're given (each start and queue
+stamps one; the old-file and link-check windows read it); and every callback a store takes
+(`transaction`, `once`, the locks) must run in the caller's async context, as plain promises do (the
+old-file link hold is an `AsyncLocalStorage`). `connection.link` can now resolve to `null` (inside
+an old company file's handler, when a current link stands): code that reads its result checks for
+it. Every link read filters on the new
+columns, so without them every sync fails, and `configure` refuses a store without the five new
+methods. Run `qubesync/kit/store-tests` against your store.
+
+```sql
+ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20) NOT NULL DEFAULT 'realtime';
+ALTER TABLE qube_connections ADD COLUMN company_file_changed_at timestamp;
+ALTER TABLE qube_connections ADD COLUMN company_file_revision integer;
+ALTER TABLE qube_runs ADD COLUMN headline text;
+ALTER TABLE qube_quickbooks_records ADD COLUMN stale_since timestamp;
+ALTER TABLE qube_quickbooks_records ADD COLUMN missing_since timestamp;
+ALTER TABLE qube_quickbooks_records ADD COLUMN review_since timestamp;
+ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
+```
+
+Existing connections take `connection_type` `'realtime'`, as qube_rails' migration gives them (it
+was onboarding's only type before); a standard one is corrected by its next event or
+`connection.refreshType()`, so the column means the same in a Rails app and a Node one. On MySQL
+write `datetime(6)` for `timestamp` and `varchar(255)` for a `varchar` with no length, and say `NULL`
+on the timestamp columns (`ADD COLUMN stale_since datetime(6) NULL`): with
+`explicit_defaults_for_timestamp` off, MySQL makes an unqualified timestamp column `NOT NULL`.
 
 ### Changed
 
@@ -18,6 +51,36 @@ reader returns goes in the minor number.
   string: `event.error === "text"`, `typeof event.error === "string"`, and string methods such as
   `event.error.includes(...)`; use `event.error.message`.
 - The kit still stores a failed run's `error` as the body carried it.
+- `operation.linkReferences(event, fn)` reads add_transaction's current shapes: a `records`
+  notification (`data.records`, each with `paths`, `action`, `kind`, `sent` and `record`, linked
+  with the record's name and EditSequence) and an ending's `output.refs` (`{ path: { list_id, type
+  } }`). `output.references` is no longer read: QuBe Sync doesn't send it, so 0.3.0 linked nothing.
+  Call it from `notification` too (README's operation example).
+- A start QuBe Sync refuses with a 4xx keeps why on the failed run: `error` is `{ code: "refused",
+  message, detail }`, the message a sentence from the answer's body and the detail its status. The
+  run status shows it in place of "it couldn't be sent".
+- `run.errorDetail()` is the error's `hint` (an older error's `detail` still reads).
+- Disconnect lets a connection go whose only unended runs are starts refused as
+  `realtime_required`, as qube_rails does.
+- A rows answer from `express.urlencoded({ extended: true })`, which makes an array for row keys
+  0, 1, 2..., is read as it was posted rather than emptied.
+- A start QuBe Sync refuses with 422 `realtime_required` keeps its run, as state
+  `realtime_required` with `error` `{ code, detail }`, rather than failing it (0.3.0 marked it
+  `failed`). It isn't ended; the sync status reads `failed` with `retry`, and the run status shows
+  the detail and "Try sending again". `run.retryStart()`, the retry route or starting again sends it
+  with the same Idempotency-Key once the connection is upgraded (QuBe Sync stores nothing for that
+  refusal); `run.realtimeRequired()`, `Operation.RETRYABLE_STATES`.
+- An answer QuBe Sync says came too late (a 409, or a 400 such as `not_awaiting_input`) puts the run
+  back to running, as one it took does, and the page says `MOVED_ON` (`errors.question_moved_on`)
+  in place of `QUESTION_CHANGED`. A newer question already on the run is left alone.
+- The question screen is qube_rails 0.3.0's (below, "The question screen"). An app that replaced
+  the `question`, `pick`, `choice` or `footer` piece, or styled `button.qube-pick` for an offered
+  record, needs to look again: an offered record's row is a `div` with its own button, a form ends in
+  `.qube-choice-actions`, and the footer has a start and an end. `button_ghost` with no classes of
+  its own no longer takes `button_secondary`'s. The run status shows a one-shot error under its
+  summary, inside the status block. The rows field's `data-qube-text-use-for-all` became
+  `-one`/`-other` (and `used-for-all`), and the message key `question.use_for_all` is plural
+  (`.one`, `.other`; a plain string still works).
 - A plain request QuickBooks may have applied reaches the kit's `timedOut(event)`, not
   `failed(event)`: routing follows `event.perhapsApplied`, so an `error` whose `errorType` is
   `outcome_unknown` or `response_too_large` goes there as a `timed_out` does. Check QuickBooks
@@ -26,6 +89,192 @@ reader returns goes in the minor number.
 
 ### Added
 
+**A connection switched to another company file**
+- `ConnectionEvent#companyFileChanged` for QuBe Sync's `connection.company_file_changed`: the
+  customer switched the connection to another company file. Every ListID and TxnID stored for the
+  connection belongs to the old file: set them aside, check them on the new file once it's
+  connected (a renamed or copied file keeps most), keep those found under the same name and ask
+  your customer about those found under another; the connection isn't connected until
+  `connection.connected` arrives again. A v2 connection's `links.company_file` is the page to
+  switch from (null for a simulated connection); `regenerateOnboarding` renews it with
+  `links.onboarding`. Also `connected`, `setupCancelled`, `stalled` and `resumed`, which Ruby's
+  `ConnectionEvent` had.
+- The operations index (`qubesync/operations/index`'s `OPERATIONS`) entries carry `idParam`: the id
+  list a query looks records up by (`"list_id"` or `"txn_id"`), null for a query with neither
+  (company, preferences, reports) and for every other action. Generated from each query's params;
+  `operations/index.d.ts` types the index.
+- The vendored webhook test vectors have `connection.company_file_changed`, and the workflow
+  vectors' bodies as QuBe Sync now sends them (each prompt choice has a `role`).
+- In the kit, `connection.company_file_changed` sets the connection back to `pending`, clears
+  `stallReason`, marks its `qube_quickbooks_records` rows stale (`staleSince`, ids kept), deletes
+  its sync marks, sets `companyFileChangedAt` and `companyFileRevision`, and calls your
+  `ConnectionEvents#companyFileChanged(event)` (it logs by default). One that comes after a later
+  event (a retry landing after `connected`) still forgets the file when it's newer than
+  `companyFileRevision` and runs the hook, leaving `status` and `revision` alone; a redelivery
+  does nothing.
+- A stale link is never used: `qbIdFor`, `findLinked`, `quickbooksRecord`, the sync status and
+  `inQuickbooksSql` / `notInQuickbooksSql` read current links only (`LINK_STATES`;
+  `connection.staleLinks()`, `missingLinks()`, `reviewLinks()`). `link` makes the row it writes
+  current. A run made before `companyFileChangedAt` no longer counts: the record reads `not_sent`
+  until its link is checked.
+- `LinkCheck`: on the next `connection.connected` it queues a plain request per kind with stale
+  links (`<kind>.query` by up to 50 ListIDs or TxnIDs, as the operations index's `idParam` says;
+  a kind with neither is kept as missing when the check starts, and reported). An id found with
+  the same name (case and spacing ignored), or kept without a name, is current again with the
+  answer's EditSequence. One found under another name is held for review (`reviewSince`,
+  `reviewName`, unused): ids carry their record's creation time, so a shared id means a copied
+  file, and a rename may be a repurposed record. `connection.confirmLink(link)` makes it current
+  with QuickBooks' name, `connection.rejectLink(link)` makes it missing. One not found is kept as
+  missing (`missingSince`, unused); the next company file change makes all of them stale again. An
+  id the answer leaves out is missing (QuickBooks' 500 warning still returns every id it has); an
+  answer with rows it didn't ask for or an odd shape, or to a check queued before the last company
+  file change, settles nothing. After each batch your
+  `ConnectionEvents#linksChecked({ kind, found, relinked, review, missing, staleLeft })` runs (it
+  logs by default). `connection.checkStaleLinks()` starts the checks again by hand.
+- `Operation.start` and `PlainRequest.queue` throw `LinkBeingChecked` for a record whose link is
+  still stale on the connection (`connection.checkingLink(record)`), first queuing its kind's
+  check again when the last one ended (or never got an answer) over `LinkCheck.RETRY_AFTER_MS`
+  (5 minutes) ago, and `LinkNeedsReview` for one under review (`linkUnderReview`); both are
+  `NotReady`.
+- `POST quickbooks/connections/:id/company_file` (`switchCompanyFile`, and `connect()`'s route):
+  renews the connection's links and redirects to its `links.company_file`, else its onboarding.
+  404 for a simulated connection.
+- `renderManageConnection(connection, { mount, csrfToken })`: "Set up QuickBooks again" and, unless
+  it's simulated, "Use a different company file", while the connection is connected or stalled.
+  New message keys `connection.set_up_again` and `connection.use_different_company_file`;
+  `connection.setUp()`, `simulated()` and `companyFileSwitchable()`.
+
+**Connections keep their type**
+- `qube_connections.connection_type` (`realtime`, `standard` or `simulated`), set when Connect makes
+  the connection and kept up to date by its events; `connection.standard()` and
+  `connection.refreshType()` (reads it from QuBe Sync after an upgrade in the dashboard). Rows from
+  before 0.4.0 take `realtime` (the column's default, as in qube_rails); `refreshType()` throws
+  `NotConnected` for a row QuBe Sync never made; an adopted connection keeps its type.
+- Connect takes `type=realtime` or `type=standard`, else the `connectionType` setting; any other
+  answers 422. It sends back through setup only a never-connected connection of that type.
+- `Operation.start` on a known standard connection throws `RealtimeRequired`
+  (`status.realtime_required`) before writing a run or calling QuBe Sync.
+
+**Run status**
+- `run.headline`, each event's sentence for a person (`qube_runs.headline`), shown for an ended run
+  whose reason doesn't already say it (`.qube-run-headline`).
+- `run.withErrors()`: an outcome such as `push_records`' `pushed_with_errors` reads "Done, but some
+  didn't go through" (`status.done_with_errors`) and adds `.qube-run-with-errors`.
+- A start keeps the run's `runUrl` from the answer's `links.self` (a `WorkflowRun`'s), falling back
+  to `links.run`; 0.3.0 read only `run`, so it stayed null. A run's `cancelUrl` is cleared when it
+  ends.
+
+**The question screen** (qube_rails 0.2.1 and 0.3.0, with the same classes, so its stylesheet fits)
+- Choices are weighed by the `role` QuBe Sync sends with each (`pick`, `search`, `decline`, `cancel`,
+  `answer`; `ChoiceView#role`, `#cancel`, `QuestionView#roles`, `#matches`, `#offeredCount`). Without
+  roles (an older QuBe Sync) choices show by their shape, as before.
+- Offered records, a decline and a search show at once. Without a decline the first record is the
+  main action; beside one, every record and the decline weigh the same. A decline that says what it
+  is as a row (a choice's new `title`, `action`, `lines` and `facts`: `ChoiceView#title`, `#action`,
+  `#lines`, `#facts`, `#row`, `#detailParts`) is a row among the records; any other is a button just
+  under them (`QuestionView#alongside`, `.qube-choice-alongside`). Cancel is alone in the footer.
+- A search beside offered records is its box alone under them (`QuestionView#searches`, piece
+  `inline_search`, `.qube-search-inline`, "Search QuickBooks…", `FieldView#inline`, `#placeholder`),
+  hidden until the script runs. A picked match shows as a row like the offered ones (a hidden slot,
+  `PickedView`, `ChoiceView#slot`, `#data`), posting the search's choice with the match; a search that
+  finds nothing makes the decline the main action. With nothing offered, a search's submit waits
+  for a pick (`ChoiceView#waitsForPick`).
+- An offered record's "Use this one" is its row's only target, described by the record's name
+  (`aria-describedby`, `ChoiceView#labelId`); a row without its own button is a button whole.
+- A name clash leads with the existing record's row (QuickBooks' name, its lines, Company, Balance,
+  Added) and "Use existing" as the main action; adding it under another name waits behind "or add it
+  under another name…" (`QuestionView#disclosed`, `#midSentence`, piece `disclosure`,
+  `.qube-choice-disclosure`), whose submit is the main action once opened. A refusal of its answer
+  opens it.
+- One button row per form (`.qube-choice-actions`, new `uiClasses` piece `choice_actions`): cancel at
+  the start as a ghost, the submit at the end. A question with one form, no picks and no exit with a
+  description puts its exits in that row, each submitting its own hidden form through `form=` (pieces
+  `submit` and `exit_button`, `QuestionView#joinedForm`, `ChoiceView#formId`); otherwise the footer
+  has cancel at the start and the rest at the end. `exits` lists cancel last.
+- A rows field of two records or more asks one at a time with the script: "1 of 3"
+  (`question.step`), Back and Next (`question.back`, `question.next`) in the form's button row, the
+  submit on the last record only. It needs the script: it and its submit are hidden until it runs,
+  with a `<noscript>` line (`question.needs_script`). "Use for the other record too" / "Use for the
+  other N records too" (`question.use_for_all`, plural) and, once pressed, "Also filled in on the
+  other record." (`question.used_for_all`). A column's `default` starts chosen (`RowView#defaults`,
+  `FieldView#value`) and counts for the other columns' `when`; a blank rows label shows no heading.
+  A boolean column answers `true` or `false`, not the text `"true"`.
+- A field that isn't required says "(optional)" after its label (`question.optional`,
+  `FieldView#optional`); a checkbox doesn't. A select starts on "Choose…" (`question.choose`).
+- A refused answer (422) keeps what was typed: `answerQuestion` resolves to `{ status: 303, error,
+  refusal }` (`{ token, choice, message, values }`, the choice's text, number, checkbox and select
+  values, none kept over 1,000 characters, and none in a cookie that would pass 4 KB),
+  `qubesync/express` keeps its message as any error (so `takeError` alone still shows it, as in
+  0.3.0) and the refusal beside it (a `qube_refusal` cookie, the session or `req.flash`);
+  `takeRefusal(req, res)`, called before `takeError`, reads it once (anything but its shape is
+  ignored) and takes the message off `takeError`, and
+  `renderQuestion(status, { refusal })` shows the message inside the question with the refused
+  choice's fields filled, `aria-invalid` and described by it (`QuestionView#errorId`,
+  `FieldView#errorId`, `#invalid`, `#ariaInvalid`). A refusal for another question is ignored.
+- After a cancel is taken the run reads "Cancelling…" (`status.cancelling`, state `cancelling`, the
+  kit's own; `operation.answered(token, { taken, cancelling })`) until its next event; a quiet one
+  offers redelivery as a running one does.
+- A search box focused empty lists the first records of its list (QuBe Sync's search with `q`
+  empty); one letter still asks nothing. A search answered 409 says the question changed
+  (`question.search_changed`).
+- The behaviour script and stylesheet are qube_rails 0.3.0's: the stylesheet sits in the
+  `components` cascade layer, so Tailwind v4 utilities and any unlayered app CSS win.
+- The storyboard's samples are QuBe Sync's current prompts (with roles and its wording), its
+  refusal screen keeps what was typed, its search in a rows field returns only the row's kind, and
+  its "nothing was sent" notice shows under the question.
+
+**qube_rails 0.3.1's company file follow-ups** (README, "The rules, in one place")
+- Work from before a company file change is the old file's (`connection.beforeCompanyFileChange(row)`):
+  a late event for such a run or request is still applied and your handlers still run, but no sync
+  mark advances, and `connection.link` (so `linkReferences`) writes its row stale, to be checked on
+  the open file, whichever Connection object the handler reaches (`connection.holdingLinks`); a held
+  link never displaces a current one (then `link` resolves to `null`; it's typed
+  `Promise<QuickbooksRecordRow | null>`). Once connected, the stale links are checked. Before, a run
+  that completed on the old file just before the switch, processed after it, recreated the deleted
+  sync mark and made old-file ids current again.
+- Before a start, queue or retry sends a record whose last run or request is the old file's and
+  hasn't ended here, it's settled with QuBe Sync first (`OldFileWork`): a run cancelled there (or
+  found by its reference), ended here once QuBe Sync says it failed or was cancelled; one QuBe Sync
+  completed waits for its ending (redelivered), then after a day its run resource is applied as the
+  ending; a request discarded there, or waiting a day for an answered webhook; one QuBe Sync never
+  acknowledged ended once 5 minutes have passed since its last send. Anything still going throws
+  `OldFileWorkPending` (a `NotReady`) and sends nothing. A run ended here this way is `cancelled`
+  with `cancelReason` the new key `status.company_file_changed`; a request is `failed` with `error`
+  `{ error_type: "company_file_changed" }`. The kit's own link check from before the change ends at
+  once. `run.retryStart()` and `retryQueue()` settle such a row and start or queue the record afresh.
+  Each start, queue and retry stamps `updatedAt`.
+- The sync status reads `sending` for an old run not ended here, and counts an old completed run
+  once the record's link is current.
+- Link checks that keep failing or never answer: one QuBe Sync took but never answered for an hour
+  of connected time (`LinkCheck.NO_ANSWER_AFTER_MS`) is failed (`error_type` `no_answer`) and
+  queued again when a held record is sent; a late answer to it still settles and reports. An answer
+  a check can't trust fails it. A refused queue keeps `{ error_type: "refused", status }`. After
+  `LinkCheck.MAX_ATTEMPTS` (3) failed checks, or 3 queues refused 400/404/422
+  (`LinkCheck.LASTING_REFUSALS`), since the change and the kind's last check that answered, its
+  stale links are kept as missing and reported; a later answer from the new file still finds them.
+  `linksChecked` runs inside the answer's row lock. A store gives `recentRequests({ connectionId,
+  operation, since, limit })`.
+- `confirmLink` and `rejectLink` lock the link; confirming clears `missingSince` too.
+- Disconnect isn't held up by the kit's own link checks (`hasWorkGoing`'s new
+  `ignoringOperationPrefix`).
+- "Set up QuickBooks again" shows for any connection QuBe Sync has made (`connection.setUpAgain()`),
+  `pending` after a switch and `setup_cancelled` included; "Use a different company file" still only
+  for a set-up, switchable one.
+- `renderReviewLinks(connection, { mount, csrfToken, label })` lists the links under review (the
+  oldest `REVIEW_LINKS_SHOWN`, 100) with "Same record" / "Not the same", posting to the new
+  `POST quickbooks/connections/:id/links/:linkId/confirm` and `/reject` (`settleLink`): another
+  account's connection or a link not on it is 404; a link settled already (a second click) or a
+  current one goes back as it is. New keys `connection.review_links.intro`, `.renamed`, `.same`,
+  `.not_same`.
+- Connect after upgrading: a pending row from before the type was kept takes `realtime`, so with
+  `connectionType: "standard"` Connect asks QuBe Sync the type of up to three never-connected rows
+  no event has typed (`revision` null), with a quick client (short timeouts, no retries), and
+  reuses one whose type matches. A row asked about gets `revision` 0, so it isn't asked again; a
+  refusal is logged and skipped, and the first lookup with no answer ends them.
+  `refreshType({ using, remember })`.
+- The retry route takes a `NotReady` (a pending old run) as it takes a refusal: back to the page.
+
+**The rest**
 - `WorkflowRunEvent#headline` and `NotificationEvent#headline`: one plain sentence saying what
   happened, for a person. Never parse it.
 - `WorkflowRunEvent#workflowId`.

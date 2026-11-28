@@ -16,11 +16,22 @@
 const { APIError } = require("../client");
 const { client, isNoAnswer } = require("./client");
 const { Run } = require("./records");
+const { RealtimeRequired, NotReady } = require("./errors");
+
+function operationModule() {
+  return require("./operation");
+}
 const { settings } = require("./settings");
 const { t } = require("./messages");
+const { FieldView } = require("./views");
 
 // What the page says when it can't, as message keys (kit/messages.js); the results carry the words.
 const QUESTION_CHANGED = "errors.question_changed";
+// ... and when QuBe Sync says the question was answered or asked again since.
+const MOVED_ON = "errors.question_moved_on";
+// A refused answer's fields kept for the page to fill again: these types, this many characters.
+const KEPT_TYPES = Object.freeze(["text", "number", "boolean", "select"]);
+const KEPT_CHARACTERS = 1000;
 const NOT_STARTING = "errors.not_starting";
 const NOT_QUIET = "errors.not_quiet";
 const REDELIVERY_REFUSED = Object.freeze({ 409: "errors.no_update_yet", 429: "errors.checked_just_now" });
@@ -53,9 +64,11 @@ async function authorizedRun(runId, request, action) {
 /**
  * Posts your user's choice, with its fields, to the question's links.decisions. Resolves to
  * { status: 303 } (back to the page), { status: 303, error } when it can't go through (the
- * question changed: QUESTION_CHANGED; a field refused: refusalMessage), or { status: 404,
- * message }. A question QuBe Sync says was answered or asked again since (a 409, or a 400) is
- * forgotten. form is the posted form: choice, and data[name] (nested or not).
+ * question changed: QUESTION_CHANGED; QuBe Sync says it was answered or asked again since, a 409
+ * or a 400: MOVED_ON, and the run reads as running), { status: 303, error, refusal } for a refused
+ * answer (a 422: refusal is { token, choice, message, values }, what was typed in its simple
+ * fields, for renderQuestion's refusal option), or { status: 404, message }. A cancel reads
+ * "Cancelling…" until the run's next event. form is the posted form: choice, and data[name].
  */
 async function answerQuestion({ runId, form, request }) {
   const { status, found } = await authorizedRun(runId, request, "an answer");
@@ -72,13 +85,35 @@ async function answerQuestion({ runId, form, request }) {
     const refused = err instanceof APIError ? err.status : 0;
     if (![400, 409, 422].includes(refused)) throw err;
     // A field QuBe Sync couldn't take: its errors.detail says which.
-    if (refused === 422) return back(refusalMessage(err));
+    if (refused === 422) return refusedAnswer(question, choice, sent, refusalMessage(err));
 
-    await found.operation.answered(question.token);
-    return back(QUESTION_CHANGED);
+    // Either way the run has moved past it: running until its next webhook says what came of it.
+    await found.operation.answered(question.token, { taken: true });
+    return back(MOVED_ON);
   }
-  await found.operation.answered(question.token, { taken: true });
+  await found.operation.answered(question.token, { taken: true, cancelling: isCancel(choice) });
   return { status: 303 };
+}
+
+// A cancel: its role, or without roles its id.
+function isCancel(choice) {
+  return Object.prototype.hasOwnProperty.call(choice, "role") ? choice.role === "cancel" : choice.id === "cancel";
+}
+
+// Back to the question with why it was refused and what was typed in its own simple fields (not a
+// search's pick or a rows field), when that fits a cookie.
+function refusedAnswer(question, choice, form, message) {
+  const nested = (form && typeof form.data === "object" && form.data) || {};
+  const values = {};
+  for (const field of choice.fields || []) {
+    if (!KEPT_TYPES.includes(FieldView.typeOf(field))) continue;
+    const flat = form[`data[${field.name}]`];
+    const sent = flat !== undefined && flat !== null ? flat : nested[field.name];
+    if (typeof sent === "string" && sent !== "") values[String(field.name)] = sent;
+  }
+  const size = Object.entries(values).reduce((sum, [name, value]) => sum + name.length + value.length, 0);
+  const kept = size > KEPT_CHARACTERS ? {} : values;
+  return { status: 303, error: message, refusal: { token: String(question.token || ""), choice: String(choice.id), message, values: kept } };
 }
 
 /**
@@ -108,10 +143,11 @@ async function searchQuestion({ runId, field, q, row, request }) {
   }
 }
 
-// What a search is asked about: q of 2 to 100 characters, a field name of 1 to 100.
+// What a search is asked about: q of 2 to 100 characters, a field name of 1 to 100. Empty browses
+// (the list's first records, as a box is focused); one letter isn't a search.
 function isSearchable(query, name) {
   const { minQuery, maxQuery, maxField } = SEARCH_LIMITS;
-  return query.length >= minQuery && query.length <= maxQuery && name.length >= 1 && name.length <= maxField;
+  return (query.length === 0 || (query.length >= minQuery && query.length <= maxQuery)) && name.length >= 1 && name.length <= maxField;
 }
 
 /**
@@ -122,12 +158,12 @@ function isSearchable(query, name) {
 async function retryStart({ runId, request }) {
   const { status, found } = await authorizedRun(runId, request, "a start retry");
   if (!found) return { status, message: "Not found" };
-  if (found.run.state !== "starting") return back(NOT_STARTING);
+  if (!operationModule().Operation.RETRYABLE_STATES.includes(found.run.state)) return back(NOT_STARTING);
 
   try {
     await found.run.retryStart();
   } catch (err) {
-    if (!(err instanceof APIError) && !isNoAnswer(err)) throw err;
+    if (!(err instanceof APIError) && !(err instanceof RealtimeRequired) && !(err instanceof NotReady) && !isNoAnswer(err)) throw err;
     // Refused (the run is now failed) or no answer again (still unconfirmed): the status on the
     // page says which.
     console.warn(`QuBe Sync: run ${found.run.id}'s start retry didn't go through (${err.name}${err.code ? ` ${err.code}` : ""})`);
@@ -191,10 +227,14 @@ function answerData(choice, form) {
 // A rows field's answer: each row's filled columns, by row key. QuBe Sync drops a column the
 // row's other answers say doesn't apply, and names any required one left out.
 function rowsData(field, form, nestedField) {
-  const nested = isObject(nestedField) ? nestedField : {};
+  // An array too, which express.urlencoded({ extended: true }) makes for row keys 0, 1, 2..., but
+  // only when the rows are exactly those keys: else an index could land on the wrong row.
+  const keys = (field.rows || []).map((row) => String(row.key));
+  const indexed = Array.isArray(nestedField) && keys.length === nestedField.length && keys.every((key, i) => key === String(i));
+  const nested = isObject(nestedField) || indexed ? nestedField : {};
   const rows = {};
   for (const row of field.rows || []) {
-    const given = isObject(nested[row.key]) ? nested[row.key] : {};
+    const given = Object.prototype.hasOwnProperty.call(nested, row.key) && isObject(nested[row.key]) ? nested[row.key] : {};
     const asked = row.columns || [];
     const values = {};
     for (const column of field.columns || []) {
@@ -202,7 +242,9 @@ function rowsData(field, form, nestedField) {
       const flat = form[`data[${field.name}][${row.key}][${column.name}]`];
       const sent = flat !== undefined && flat !== null ? flat : given[column.name];
       const text = typeof sent === "string" || typeof sent === "number" ? String(sent).trim() : "";
-      if (text) values[column.name] = column.type === "number" ? number(text) : text;
+      // A checkbox, as a choice's: true or false (QuBe Sync drops one whose "when" doesn't hold).
+      if (column.type === "boolean") values[column.name] = text === "true";
+      else if (text) values[column.name] = column.type === "number" ? number(text) : text;
     }
     rows[row.key] = values;
   }
@@ -230,6 +272,8 @@ function refusalMessage(err) {
 
 module.exports = {
   QUESTION_CHANGED,
+  MOVED_ON,
+  KEPT_CHARACTERS,
   NOT_STARTING,
   NOT_QUIET,
   REDELIVERY_REFUSED,

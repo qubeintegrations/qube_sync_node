@@ -11,6 +11,15 @@ import {
   PlainRequest,
   QueuedRequest,
   RealtimeRequired,
+  LinkBeingChecked,
+  LinkNeedsReview,
+  LinkCheck,
+  switchCompanyFile,
+  renderManageConnection,
+  renderReviewLinks,
+  settleLink,
+  OldFileWork,
+  OldFileWorkPending,
   Run,
   StoreConflict,
   SyncStatus,
@@ -43,13 +52,17 @@ import type {
   QueuedRequestRow,
   RequestEvent,
   QuickbooksRecordRow,
+  LinksChecked,
+  LinkState,
+  QuestionRefusal,
+  ChoiceRole,
   RunRow,
   SyncStatusName,
   Settings,
   Store,
   WorkflowRunEvent,
 } from "qubesync/kit";
-import { connect, questions, storyboard as storyboardRouter, takeError, webhooks } from "qubesync/express";
+import { connect, questions, storyboard as storyboardRouter, takeError, takeRefusal, webhooks } from "qubesync/express";
 import { connectQuickbooks, disconnectQuickbooks, redeliver, receiveWebhook } from "qubesync/kit";
 import storeTests = require("qubesync/kit/store-tests");
 
@@ -93,8 +106,8 @@ class CreateInvoice extends Operation<Invoice> {
     if (event.outcome !== "added") return;
     const output = event.output as { record?: { txn_id?: string; ref_number?: string } } | null;
     const txn = (output && output.record) || {};
-    const row: QuickbooksRecordRow = await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
-    this.record.status = row.qbId ? "sent" : this.record.status;
+    const row: QuickbooksRecordRow | null = await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
+    this.record.status = row && row.qbId ? "sent" : this.record.status;
   }
 
   async notification(event: NotificationEvent) {
@@ -134,10 +147,63 @@ class QuickbooksConnectionEvents extends ConnectionEvents {
     if (this.connection.notCheckingIn()) console.log("turn the QuickBooks computer on");
   }
 
+  async companyFileChanged(event: ConnectionEvent) {
+    const changed: boolean = event.companyFileChanged;
+    const at: Date | null = this.connection.companyFileChangedAt;
+    console.log(changed, at, this.connection.status);
+  }
+
+  async linksChecked({ kind, review, staleLeft }: LinksChecked) {
+    for (const { link, oldName, newName } of review) console.log(kind, link.qbId, oldName, newName, link.reviewName);
+    if (staleLeft === 0) console.log("every link checked");
+  }
+
   async disconnected() {
     await this.store.getConnection(this.connection.id);
   }
 }
+
+async function companyFile(connection: Connection, invoice: Invoice): Promise<string> {
+  const stale: QuickbooksRecordRow[] = await connection.staleLinks({ kind: "customer" });
+  const [first] = await connection.reviewLinks();
+  if (first) await connection.confirmLink(first);
+  const missing = await connection.missingLinks();
+  const waiting: boolean = (await connection.checkingLink(invoice)) || (await connection.linkUnderReview(invoice));
+  try {
+    await connection.waitForLinkCheck(invoice, "the invoice");
+  } catch (err) {
+    if (err instanceof LinkBeingChecked || err instanceof LinkNeedsReview) console.log(err.message);
+  }
+  const checks: QueuedRequest[] = await connection.checkStaleLinks();
+  const id: "list_id" | "txn_id" | null = LinkCheck.idParam("invoice");
+  const state: LinkState = "stale";
+  const switched = await switchCompanyFile({ request: null, id: connection.id });
+  const type: string | null = await connection.refreshType();
+  const html: string = renderManageConnection(connection, { csrfToken: "x", mount: "/app" }) + (await renderReviewLinks(connection, { label: (r) => String(r.id) }));
+  const settled = await settleLink({ request: null, id: connection.id, linkId: 1, how: "confirm" });
+  void [settled.status, connection.setUpAgain(), connection.beforeCompanyFileChange({ createdAt: new Date() }), LinkCheck.MAX_ATTEMPTS, LinkCheck.LASTING_REFUSALS, connection.linksHeldReason()];
+  try {
+    await OldFileWork.settleRun(await Run.latestFor(invoice, "create_invoice"), connection);
+  } catch (err) {
+    if (err instanceof OldFileWorkPending) console.log("try again shortly", OldFileWork.UNCONFIRMED_AFTER_MS);
+  }
+  await connection.refreshType({ remember: true });
+  return [stale.length, missing.length, waiting, checks.length, id, state, switched.status, type, connection.setUp(), connection.companyFileSwitchable(), html].join("");
+}
+void companyFile;
+
+function questionScreen(run: Run, refusal: QuestionRefusal | null): string {
+  const view = QuestionView.fromRun(run, { refusal });
+  if (!view) return "";
+  const offered: number = view.offeredCount;
+  const joined: string | null = view.joinedForm ? view.joinedForm.formId : null;
+  const roles: (ChoiceRole | null)[] = view.choices.map((c) => c.role);
+  const facts = view.picks.flatMap((c) => c.facts.map((f) => f.label + f.value));
+  const inline: boolean[] = view.searches.flatMap((c) => c.fields.map((f) => f.inline && !f.required));
+  const realtime: boolean = run.realtimeRequired();
+  return [offered, joined, roles.join(), facts.join(), inline.join(), realtime, view.uiText("step", { position: 1, count: 2 }), renderQuestion(run, { refusal })].join("");
+}
+void questionScreen;
 
 // quickbooks-desktop/config.ts
 declare const queue: { add(name: string, data: QubeDelivery): Promise<unknown> };
@@ -194,6 +260,8 @@ app.get("/invoices/:id", async (req, res) => {
   const since: Date | null = await connection.lastSyncedAt("pull_changes");
   void [row.state, queued.done(), queued.webhookUrl(), since];
   const error: string | null = takeError(req, res);
+  const refusal = takeRefusal(req, res);
+  void (refusal && refusal.values);
   const where: string = connection.inQuickbooksSql("invoices", { recordType: "Invoice" }) + connection.sendingSql("invoices", { recordType: "Invoice", operation: "create_invoice", dialect: "mysql" });
   res.send(renderRunStatus(sync, { error }) + renderQuestion(sync) + name + qbId + retry + stuck + reused + where + REDELIVERY_REFUSED[409] + SIGNATURE_HINTS.stale + renderAssets({ stylesheet: true }));
 });

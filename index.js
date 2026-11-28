@@ -285,6 +285,23 @@ class ConnectionEvent extends Event {
     const fromConnection = own(this.connection, "stall_reason");
     return fromConnection !== null ? fromConnection : own(this.body, "stall_reason");
   }
+  get connected() {
+    return this.event === "connection.connected";
+  }
+  get setupCancelled() {
+    return this.event === "connection.setup_cancelled";
+  }
+  get stalled() {
+    return this.event === "connection.stalled";
+  }
+  get resumed() {
+    return this.event === "connection.resumed";
+  }
+  // The customer chose another company file: stop using the ListIDs/TxnIDs stored for this
+  // connection until they're checked on the new file, and wait for connected again.
+  get companyFileChanged() {
+    return this.event === "connection.company_file_changed";
+  }
   get dedupeKey() {
     return this.deliveryId;
   }

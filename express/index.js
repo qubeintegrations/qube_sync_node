@@ -6,7 +6,7 @@
 //   app.use(webhooks());       // before app.use(express.json()): no sign-in, no CSRF
 //   app.use(express.json());
 //   app.use(requireSignIn);    // your sign-in, and your CSRF protection
-//   app.use(connect());        // POST /quickbooks/connections, .../:id/onboarding, DELETE .../:id
+//   app.use(connect());        // POST /quickbooks/connections, .../:id/onboarding, .../:id/company_file, DELETE .../:id
 //   app.use(questions());      // POST /qube/questions/runs/:id, GET .../search, POST /qube/runs/:id/retry_start and /redeliver,
 //                              // GET /qube/assets/question.js and qubesync.css
 //   app.use(storyboard());     // GET /qube/storyboard(/:screen): every screen with sample data, in development
@@ -122,6 +122,12 @@ function webhooks(options) {
  * your sign-in and CSRF protection. QuBe Sync's setup doesn't come back to your app: it tells the
  * connection by webhook.
  *
+ * POST /quickbooks/connections/:id/links/:linkId/confirm and /reject settle a link under review
+ * (settleLink, from renderReviewLinks) and go back to the page.
+ *
+ * POST /quickbooks/connections/:id/company_file sends them to QuBe Sync's page for switching one of
+ * their connections to another company file (switchCompanyFile; 404 for a simulated one).
+ *
  * DELETE /quickbooks/connections/:id disconnects one of the signed-in account's connections
  * (disconnectQuickbooks), and redirects back (303), with RUNS_GOING while a run or request hasn't
  * ended. POST /quickbooks/connections/:id/disconnect does the same, for an HTML form, which can't
@@ -142,6 +148,7 @@ function connect(options) {
         name: param(req, "name"),
         another: param(req, "new") === "1",
         simulated: param(req, "simulated") === "1",
+        type: param(req, "type"),
       });
       send(req, res, result);
     })
@@ -152,6 +159,20 @@ function connect(options) {
       send(req, res, await kit.resendOnboarding({ request: req, id: req.params.id }));
     })
   );
+  router.post(
+    "/quickbooks/connections/:id/company_file",
+    handler(async (req, res) => {
+      send(req, res, await kit.switchCompanyFile({ request: req, id: req.params.id }));
+    })
+  );
+  for (const how of ["confirm", "reject"]) {
+    router.post(
+      `/quickbooks/connections/:id/links/:linkId/${how}`,
+      handler(async (req, res) => {
+        send(req, res, await kit.settleLink({ request: req, id: req.params.id, linkId: req.params.linkId, how }));
+      })
+    );
+  }
   const disconnect = handler(async (req, res) => {
     send(req, res, await kit.disconnectQuickbooks({ request: req, id: req.params.id }));
   });
@@ -162,10 +183,13 @@ function connect(options) {
 
 // A kit result: a redirect (303 with no location: back to the page, with its error kept for the
 // page to show once), or a status with its plain-text message.
-function send(req, res, { status, location, error, message }) {
+function send(req, res, { status, location, error, message, refusal }) {
   if (location) return res.redirect(status, location);
   if (status === 303) {
+    // A refused answer's message is kept as any error is (takeError shows it), and the refusal
+    // beside it with what was typed (takeRefusal).
     if (error) keepError(req, res, error);
+    if (refusal) keepRefusal(req, res, refusal);
     return res.redirect(303, back(req));
   }
   if (message) return res.status(status).type("text/plain").send(message);
@@ -193,6 +217,13 @@ function keepError(req, res, error) {
  * so pass it to one of renderRunStatus or renderQuestion (their error option).
  */
 function takeError(req, res) {
+  const text = keptError(req, res);
+  // The question shows it, through the refusal takeRefusal took.
+  if (text !== null && text === req.qubeRefusalMessage) return null;
+  return text;
+}
+
+function keptError(req, res) {
   if (typeof req.flash === "function") {
     const [first] = req.flash(ERROR_KEY) || [];
     if (first) return first;
@@ -206,6 +237,67 @@ function takeError(req, res) {
   if (text === null) return null;
   res.clearCookie(ERROR_COOKIE, { path: "/" });
   return text === "" ? null : text;
+}
+
+const REFUSAL_COOKIE = "qube_refusal";
+const REFUSAL_KEY = "qubeRefusal";
+// A cookie is 4 KB at most, its name included: past this, what was typed is dropped.
+const MAX_REFUSAL_COOKIE_BYTES = 3800;
+
+// The same places as an error, as JSON: { token, choice, message, values }.
+function keepRefusal(req, res, refusal) {
+  const kept = { token: String(refusal.token), choice: String(refusal.choice), message: String(refusal.message || "").slice(0, MAX_ERROR_LENGTH), values: refusal.values || {} };
+  if (typeof req.flash === "function") return req.flash(REFUSAL_KEY, JSON.stringify(kept));
+  if (hasSession(req)) {
+    req.session[REFUSAL_KEY] = JSON.stringify(kept);
+    return undefined;
+  }
+  let text = JSON.stringify(kept);
+  if (Buffer.byteLength(encodeURIComponent(text)) > MAX_REFUSAL_COOKIE_BYTES) text = JSON.stringify({ ...kept, values: {} });
+  // Still too big (a long message in a non-Latin script): the error cookie carries the message alone.
+  if (Buffer.byteLength(encodeURIComponent(text)) > MAX_REFUSAL_COOKIE_BYTES) return undefined;
+  res.cookie(REFUSAL_COOKIE, text, { path: "/", httpOnly: true, sameSite: "lax", maxAge: 60 * 1000, secure: req.secure });
+  return undefined;
+}
+
+/**
+ * A refused answer the question route sent the user back with ({ token, choice, message, values }),
+ * or null; taken once. Pass it to renderQuestion's refusal option: the question shows its message,
+ * marks the choice's fields invalid and fills them with what was typed. Call it before takeError,
+ * which then leaves out the refusal's own message, so the page shows it once, in the question.
+ */
+function takeRefusal(req, res) {
+  let text = null;
+  if (typeof req.flash === "function") [text] = req.flash(REFUSAL_KEY) || [];
+  if (!text && hasSession(req) && req.session[REFUSAL_KEY]) {
+    text = req.session[REFUSAL_KEY];
+    delete req.session[REFUSAL_KEY];
+  }
+  if (!text) {
+    text = cookieValue(req, REFUSAL_COOKIE);
+    if (text !== null) res.clearCookie(REFUSAL_COOKIE, { path: "/" });
+  }
+  const refusal = refusalOf(text);
+  if (refusal) req.qubeRefusalMessage = refusal.message;
+  return refusal;
+}
+
+// A kept refusal's shape, checked: anything else (an old or altered cookie) is nothing.
+function refusalOf(text) {
+  if (typeof text !== "string" || text === "") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (_ignored) {
+    return null;
+  }
+  if (!isPlainObject(parsed) || typeof parsed.token !== "string" || typeof parsed.choice !== "string" || typeof parsed.message !== "string") return null;
+  if (!isPlainObject(parsed.values) || !Object.values(parsed.values).every((v) => typeof v === "string")) return null;
+  return { token: parsed.token, choice: parsed.choice, message: parsed.message, values: { ...parsed.values } };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 }
 
 // express-session's, or any session middleware's object.
@@ -339,7 +431,7 @@ function storyboard(options) {
     "/qube/storyboard/:screen/search",
     handler(async (req, res) => {
       const screen = screenOf(req, res);
-      if (screen) res.json(board.matches(screen, req.query.field, req.query.q));
+      if (screen) res.json(board.matches(screen, req.query.field, req.query.q, typeof req.query.row === "string" ? req.query.row : null));
     })
   );
   router.post(
@@ -391,4 +483,4 @@ function back(req) {
   return "/";
 }
 
-module.exports = { webhooks, connect, questions, storyboard, takeError, redirectBack };
+module.exports = { webhooks, connect, questions, storyboard, takeError, takeRefusal, redirectBack };

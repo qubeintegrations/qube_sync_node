@@ -40,7 +40,7 @@ describe("styling: the view-models", () => {
     const view = question(p);
     assert.strictEqual(view.message, p.message);
     assert.strictEqual(view.token, "Vq3kT9xRb2LmW8sZ");
-    assert.deepStrictEqual(view.details, [{ label: "Customer", value: "Riverbend" }]);
+    assert.deepStrictEqual(view.details, []);
     assert.deepStrictEqual(view.choices.map((c) => c.id), ["use:1", "use", "none", "cancel"]);
     assert.strictEqual(view.choices[0].detail, "similar name");
     assert.strictEqual(view.choices[0].actionUrl, "/q/1");
@@ -49,9 +49,9 @@ describe("styling: the view-models", () => {
     const field = view.choices[1].fields[0];
     assert.deepStrictEqual(
       [field.type, field.name, field.inputName, field.domId, field.label, field.required],
-      ["search", "list_id", "data[list_id]", "qube-Vq3kT9xRb2LmW8sZ-1-list_id", "The one to use", true]
+      ["search", "list_id", "data[list_id]", "qube-Vq3kT9xRb2LmW8sZ-1-list_id", "Not listed? Search QuickBooks", false]
     );
-    assert.deepStrictEqual([field.searchUrl, field.searchField, field.kind, field.piece, field.labelled], ["/q/1/search", "list_id", "customer", "fields/search", true]);
+    assert.deepStrictEqual([field.searchUrl, field.searchField, field.kind, field.piece, field.labelled, field.placeholder], ["/q/1/search", "list_id", "customer", "fields/search", true, "Search QuickBooks…"]);
   });
 
   it("comes from a run's open question with the run's routes, and is null when it isn't asking", async () => {
@@ -76,7 +76,23 @@ describe("styling: the view-models", () => {
   });
 
   describe("RowsView", () => {
-    const rows = () => question(sample("rows")).choices[0].fields[0].rows;
+    // The storyboard's action column starts at create (its default); these read the prompt without
+    // it, where nothing is chosen until the person chooses.
+    const withoutDefault = (p) => {
+      const copy = JSON.parse(JSON.stringify(p));
+      for (const choice of copy.choices) for (const f of choice.fields || []) for (const c of f.columns || []) delete c.default;
+      return copy;
+    };
+    const rows = () => question(withoutDefault(sample("rows"))).choices[0].fields[0].rows;
+
+    it("starts a column at its default: checked, and the cells it brings shown and required", () => {
+      const vinyl = question(sample("rows")).choices[0].fields[0].rows.rows[1];
+      assert.strictEqual(vinyl.cells[0].field.value, "create");
+      const income = vinyl.cells.find((c) => c.column === "income_account");
+      assert.deepStrictEqual([income.hidden, income.field.required, income.field.disabled], [false, true, false]);
+      const html = kit.renderer().render("rows/segmented", vinyl.cells[0].field);
+      assert.ok(/value="create" required checked/.test(html));
+    });
 
     it("has the columns, a row per record, and a cell per column it asks or has a value for", () => {
       const view = rows();
@@ -110,7 +126,6 @@ describe("styling: the view-models", () => {
       const income = vinyl.cells.find((c) => c.column === "income_account");
       assert.deepStrictEqual([income.hidden, income.required, income.field.required, income.field.disabled], [true, true, false, true]);
       assert.strictEqual(vinyl.cells.find((c) => c.column === "item_type").field.segmented, false); // four options: a select
-      assert.strictEqual(question(sample("missing_record")).choices[0].fields[0].rows.setAll, null); // one record
     });
   });
 
@@ -182,16 +197,78 @@ describe("styling: the view-models", () => {
 });
 
 describe("styling: a question's choices by kind", () => {
-  it("makes a choose list's items picks, a choice with fields a form, and the rest exits", () => {
+  const withoutRoles = (key) => {
+    const p = sample(key);
+    return question({ ...p, choices: p.choices.map(({ role, ...rest }) => rest) });
+  };
+  const ids = (list) => list.map((c) => c.id);
+
+  it("weighs offered records and a decline beside them the same, the search a box under them, cancel last", () => {
     const view = question(sample("near_match"));
-    assert.deepStrictEqual(arranged(view), [["use:1", "pick", null], ["use", "form", "primary"], ["none", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
-    assert.deepStrictEqual([view.picks, view.forms, view.exits].map((l) => l.map((c) => c.id)), [["use:1"], ["use"], ["none", "cancel"]]);
-    assert.strictEqual(view.plain, false);
+    assert.deepStrictEqual([view.roles, view.matches], [true, true]);
+    assert.deepStrictEqual(arranged(view), [["use:1", "pick", "secondary"], ["use", "form", "secondary"], ["none", "pick", "secondary"], ["cancel", "exit", "ghost"]]);
+    assert.deepStrictEqual(view.picks.map((c) => [c.id, c.role, c.slot]), [["use:1", "pick", false], ["use", "search", true], ["none", "decline", false]]);
+    assert.deepStrictEqual([view.searches, view.forms, view.alongside, view.disclosed, view.exits].map(ids), [["use"], [], [], [], ["cancel"]]);
+    assert.deepStrictEqual([view.offeredCount, view.joinedForm, view.plain], [1, null, false]);
   });
 
-  it("fills no button for a pick from a list, and fills only the first form's submit", () => {
-    assert.deepStrictEqual(arranged(question(sample("choose"))), [["use:1", "pick", null], ["use:2", "pick", null], ["none", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
-    assert.deepStrictEqual(arranged(question(sample("record_search"))), [["use:1", "pick", null], ["use:2", "pick", null], ["use:3", "pick", null], ["use", "form", "primary"], ["cancel", "exit", "ghost"]]);
+  it("gives the search box under offered records a slot for its pick, posting the search's choice", () => {
+    const slot = question(sample("near_match")).picks[1];
+    assert.deepStrictEqual([slot.id, slot.kind, slot.style, slot.label, slot.data], ["use", "pick", "secondary", "", { "data[list_id]": "" }]);
+    assert.strictEqual(slot.actionUrl, "/q/1");
+    const field = question(sample("near_match")).searches[0].fields[0];
+    assert.deepStrictEqual([field.inline, field.required, field.placeholder], [true, false, "Search QuickBooks…"]);
+  });
+
+  it("puts a decline with no row of its own just under the offered records, with their weight", () => {
+    assert.deepStrictEqual(arranged(question(sample("choose"))), [["use:1", "pick", "secondary"], ["use:2", "pick", "secondary"], ["none", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
+    assert.deepStrictEqual(ids(question(sample("choose")).alongside), ["none"]);
+    assert.deepStrictEqual(ids(question(sample("choose")).exits), ["cancel"]);
+    assert.deepStrictEqual(ids(question(sample("ask_about_add")).alongside), ["add_again"]);
+    assert.deepStrictEqual(arranged(question(sample("ask_about_add"))), [["use_existing:1", "pick", "secondary"], ["add_again", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
+  });
+
+  it("keeps the first offered record the main action without a decline, the search a box under them", () => {
+    const view = question(sample("record_search"));
+    assert.deepStrictEqual(arranged(view), [["use:1", "pick", "primary"], ["use:2", "pick", "secondary"], ["use:3", "pick", "secondary"], ["use", "form", "secondary"], ["cancel", "exit", "ghost"]]);
+    assert.deepStrictEqual(ids(view.picks), ["use:1", "use:2", "use:3", "use"]);
+    assert.deepStrictEqual([ids(view.searches), view.offeredCount], [["use"], 3]);
+  });
+
+  it("shows the search as a section when nothing is offered, its submit waiting for a pick", () => {
+    const p = sample("near_match");
+    const view = question({ ...p, choices: p.choices.filter((c) => c.role !== "pick") });
+    assert.deepStrictEqual([view.searches, ids(view.forms)], [[], ["use"]]);
+    assert.deepStrictEqual([view.forms[0].style, view.forms[0].waitsForPick, view.forms[0].fields[0].required], ["primary", true, true]);
+    assert.strictEqual(view.joinedForm.id, "use");
+    assert.deepStrictEqual(ids(view.exits), ["none", "cancel"]);
+  });
+
+  it("puts cancel last among the exits, whatever its place in the prompt", () => {
+    const view = question({ token: "t", message: "?", choices: [{ id: "stop", label: "Stop", fields: [], role: "cancel" }, { id: "none", label: "It's not there", fields: [], role: "decline" }] });
+    assert.deepStrictEqual(ids(view.exits), ["none", "stop"]);
+  });
+
+  it("looks its own words up in one place, the rows field's step line too", () => {
+    const view = question(sample("rows"));
+    assert.strictEqual(view.uiText("disclose_choice", { label: "add it under another name" }), "or add it under another name…");
+    assert.strictEqual(view.uiText("search_quickbooks"), "Search QuickBooks…");
+    assert.strictEqual(view.choices[0].fields[0].rows.uiText("step", { position: 1, count: 3 }), "1 of 3");
+  });
+
+  it("takes a role it doesn't know as answer", () => {
+    const view = question({ token: "t", message: "?", choices: [{ id: "later", label: "Ask me later", fields: [], role: "snooze" }] });
+    assert.deepStrictEqual(view.choices.map((c) => c.role), ["answer"]);
+  });
+
+  it("without roles, guesses from each choice's shape: picks are rows, the first form primary", () => {
+    assert.strictEqual(withoutRoles("near_match").roles, false);
+    assert.deepStrictEqual(arranged(withoutRoles("near_match")), [["use:1", "pick", null], ["use", "form", "primary"], ["none", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
+    assert.deepStrictEqual(arranged(withoutRoles("choose")), [["use:1", "pick", null], ["use:2", "pick", null], ["none", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
+    assert.deepStrictEqual(arranged(withoutRoles("record_search")), [["use:1", "pick", null], ["use:2", "pick", null], ["use:3", "pick", null], ["use", "form", "primary"], ["cancel", "exit", "ghost"]]);
+  });
+
+  it("fills only the first form's submit", () => {
     const field = (name) => [{ name, type: "string", label: name, required: true }];
     const forms = question({
       token: "t",
@@ -205,31 +282,74 @@ describe("styling: a question's choices by kind", () => {
     assert.deepStrictEqual(arranged(forms), [["narrow", "form", "primary"], ["rename", "form", "secondary"], ["cancel", "exit", "ghost"]]);
   });
 
-  it("shows a plain choice before the first form as a pick when there are none, and a plain question in one row", () => {
-    assert.deepStrictEqual(arranged(question(sample("name_clash"))), [["use_existing", "pick", null], ["rename", "form", "primary"], ["cancel", "exit", "ghost"]]);
+  it('leads a name clash with the existing record, the rename behind "or add it under another name…"', () => {
+    const view = question(sample("name_clash"));
+    assert.deepStrictEqual(arranged(view), [["use_existing", "pick", "primary"], ["rename", "form", "primary"], ["cancel", "exit", "ghost"]]);
+    assert.deepStrictEqual([view.picks, view.forms, view.disclosed, view.exits].map(ids), [["use_existing"], [], ["rename"], ["cancel"]]);
+    assert.strictEqual(view.midSentence(view.disclosed[0].label), "add it under another name");
+    assert.strictEqual(view.joinedForm, null);
+  });
+
+  it("never puts a search behind the disclosure, only the forms that answer", () => {
+    const view = question({
+      token: "t",
+      message: "?",
+      choices: [
+        { id: "use_existing", label: "Use the existing record", role: "answer", title: "RIVERBEND", fields: [] },
+        { id: "use", label: "Use this one", role: "search", fields: [{ name: "list_id", type: "record", kind: "customer", required: true }] },
+        { id: "rename", label: "Add it under another name", role: "answer", fields: [{ name: "name", type: "string", required: true }] },
+        { id: "cancel", label: "Cancel", role: "cancel", fields: [] },
+      ],
+    });
+    assert.deepStrictEqual(ids(view.disclosed), ["rename"]);
+  });
+
+  it("reads a choice about one record: its title, action, lines and facts", () => {
+    const record = question(sample("name_clash")).picks[0];
+    assert.deepStrictEqual([record.title, record.action, record.lines], ["RIVERBEND ELECTRIC", "Use existing", ["ap@riverbend.example · 512-555-0142 · Austin"]]);
+    assert.deepStrictEqual(record.facts.map((f) => [f.label, f.value]), [["Company", "Riverbend Electric LLC"], ["Balance", "1,250.00"], ["Added", "Mar 2, 2024"]]);
+    assert.strictEqual(record.row, true);
+    assert.deepStrictEqual(record.detailParts(record.lines[0]), ["ap@riverbend.example ·", "512-555-0142 ·", "Austin"]);
+    assert.strictEqual(question(sample("choose")).picks[0].row, false);
+  });
+
+  it("keeps a question of plain choices in one row, the first primary", () => {
     const plain = question({ token: "t", message: "?", choices: ["approve", "skip", "cancel"].map((id) => ({ id, label: id, fields: [] })) });
     assert.strictEqual(plain.plain, true);
     assert.deepStrictEqual(arranged(plain), [["approve", "exit", "primary"], ["skip", "exit", "secondary"], ["cancel", "exit", "ghost"]]);
   });
 
-  it("has at most one primary button on every storyboard question", () => {
+  it("has at most one primary button on every storyboard question, a disclosed form's aside", () => {
     for (const key of kit.storyboard.QUESTIONS) {
-      assert.ok(question(sample(key)).choices.filter((c) => c.style === "primary").length <= 1, key);
+      const view = question(sample(key));
+      assert.ok(view.choices.filter((c) => !view.disclosed.includes(c) && c.style === "primary").length <= 1, key);
     }
   });
 });
 
 describe("styling: uiClasses and pieces", () => {
+  // A choice's form, by its data-qube-choice, as HTML.
+  const formOf = (html, id) => {
+    const at = html.indexOf(`data-qube-choice="${id}"`);
+    assert.ok(at >= 0, `no form for ${id}`);
+    const start = html.lastIndexOf("<form", at);
+    return html.slice(start, html.indexOf("</form>", at) + "</form>".length);
+  };
+
   it("adds uiClasses beside the qube- classes, from the setting and a render's own", async () => {
     reset({ uiClasses: { question: "card", button: ["btn", "btn-primary"], button_secondary: "btn btn-link", input: "form-control", label: "form-label", search_result: "list-group-item" } });
     const { run } = await fixtures();
     await run.update({ question: prompt() });
     const html = kit.renderQuestion(run, { uiClasses: { status: "alert" } });
     assert.ok(html.includes(`<section class="qube-question card"`));
-    assert.strictEqual(html.match(/btn-primary/g).length, 1); // the form's submit; a pick is never a button
-    assert.ok(/data-qube-choice="use" [^>]*>[\s\S]*?<button type="submit" class="qube-choice-button btn btn-primary"/.test(html));
-    assert.ok(/data-qube-choice="use:1"[\s\S]*?<button type="submit" class="qube-pick">/.test(html));
-    assert.ok(/data-qube-choice="cancel"[\s\S]*?<button type="submit" class="qube-choice-button btn btn-link" data-qube-button="ghost">/.test(html));
+    // The offered record and the decline beside it weigh the same: no primary button. The search box under them has no submit.
+    assert.ok(!/class="[^"]*btn-primary[^"]*"/.test(html.replace(/data-qube-button-class="[^"]*"/g, "")));
+    assert.ok(formOf(html, "use:1").includes(`<button type="submit" class="qube-pick-action qube-choice-button btn btn-link"`));
+    assert.ok(formOf(html, "use:1").includes(`<div class="qube-pick">`));
+    assert.ok(!/<button/.test(html.match(/<form[^>]*qube-search-inline[\s\S]*?<\/form>/)[0]));
+    assert.ok(formOf(html, "none").includes(`<button type="submit" class="qube-choice-button btn btn-link"`));
+    // Cancel is a ghost: with no button_ghost piece it takes no host class (the kit's look).
+    assert.ok(/<button type="submit" class="qube-choice-button" data-qube-button="ghost">/.test(formOf(html, "cancel")));
     assert.ok(html.includes(`class="qube-search-input form-control"`));
     assert.ok(html.includes(`class="qube-label form-label"`));
     assert.ok(html.includes(`data-qube-result-class="qube-search-result list-group-item"`));
@@ -243,12 +363,12 @@ describe("styling: uiClasses and pieces", () => {
     await run.update({ question: prompt() });
     const html = kit.renderQuestion(run);
     assert.ok(html.includes(`<div class="qube-picks list" role="list">`));
-    assert.ok(html.includes(`<button type="submit" class="qube-pick list-item">`));
-    assert.ok(html.includes(`<span class="qube-pick-detail muted">`));
-    assert.ok(html.includes(`<div class="qube-choice-divider or" role="separator">`));
-    assert.ok(html.includes(`<div class="qube-choice-footer actions">`));
-    assert.ok(html.includes(`class="qube-choice-button btn-2" data-qube-button="secondary">None of these`));
-    assert.ok(html.includes(`class="qube-choice-button btn-link" data-qube-button="ghost">Cancel`));
+    assert.ok(formOf(html, "use:1").includes(`<div class="qube-pick list-item">`));
+    assert.ok(formOf(html, "use:1").includes(`<span class="qube-pick-detail muted">`));
+    assert.ok(!html.includes("qube-choice-divider")); // the search is a box under the picks
+    const choose = (await run.update({ question: sample("choose") }), kit.renderQuestion(run));
+    assert.ok(/<div class="qube-choice-alongside">\n<form[^>]*data-qube-choice="none"[\s\S]*?<button type="submit" class="qube-choice-button btn-2"/.test(choose));
+    assert.ok(/<div class="qube-choice-footer actions">[\s\S]*data-qube-choice="cancel"[\s\S]*?class="qube-choice-button btn-link" data-qube-button="ghost"/.test(choose));
   });
 
   it("throws for an unknown class piece or piece name, naming the ones there are", () => {
@@ -284,7 +404,7 @@ describe("styling: uiClasses and pieces", () => {
     const { run } = await fixtures();
     await run.update({ question: prompt() });
     const html = kit.renderQuestion(run, { csrfToken: "t" });
-    const form = html.split(`data-qube-choice="use" data-qube-choice-kind="form">`)[1].split("</form>")[0];
+    const form = formOf(html, "use");
     assert.deepStrictEqual([...form.matchAll(/<input[^>]* name="([^"]+)"/g)].map((m) => m[1]), ["_csrf", "choice", "data[list_id]"]);
 
     const rows = sample("rows");
@@ -390,15 +510,23 @@ describe("styling: the storyboard", () => {
     assert.ok(panel("stalled_quickbooks_unavailable").includes("can&#39;t open QuickBooks"));
     assert.ok(panel("failed").includes("active in QuickBooks"));
     assert.ok(panel("error").includes(`<p class="qube-error" role="alert">`));
-    assert.ok(/<section class="qube-question"[^>]*>\n<p class="qube-error" role="alert">That answer couldn&#39;t be used/.test(panel("refusal")));
+    assert.ok(/<section class="qube-question"[^>]*>\n<p class="qube-error" role="alert" id="qube-error-[^"]+">That answer couldn&#39;t be used/.test(panel("refusal")));
     assert.strictEqual(panel("rows").match(/data-qube-row="[^"]+" data-qube-values=/g).length, 3);
     assert.strictEqual(panel("missing_record").match(/data-qube-row="[^"]+" data-qube-values=/g).length, 1);
     assert.ok(panel("missing_record").includes("Create it") && panel("missing_record").includes("Use an existing one"));
-    assert.ok(panel("near_match").includes("None of these: add &quot;Riverbend&quot; as new"));
+    const refusal = panel("refusal");
+    assert.ok(/<input type="text" name="data\[name\]" value="Riverbend Electric"[^>]*aria-invalid="true" aria-describedby="qube-error-Zk8tX1yDv6SmE8gG"/.test(refusal)); // what was typed
+    // The action column's default starts chosen, so Create's own fields show; a blank label, no heading.
+    const missing = panel("missing_record");
+    assert.ok(/class="qube-segment-input qube-rows-input"[^>]*value="create"|value="create"[^>]*checked/.test(missing));
+    assert.ok(!/value="use"[^>]*checked/.test(missing));
+    assert.ok(!missing.includes("qube-rows-label"));
+    for (const words of ["Riverbend", "new customer in QuickBooks", "Add as new"]) assert.ok(panel("near_match").includes(words), words);
     assert.ok(panel("near_match").includes(`data-qube-search="/app/qube/storyboard/near_match/search"`));
     assert.ok(panel("failed").includes(`<code>pieces[&quot;run_status/status&quot;]</code>`) && panel("failed").includes(`pieces[&quot;run_status/detail&quot;]`));
     // At most one filled button per question, and no submit disabled in the markup.
-    for (const key of kit.storyboard.QUESTIONS) assert.ok((panel(key).match(/data-qube-button="primary"/g) || []).length <= 1, key);
+    // A disclosed form's submit aside (it's the main action once opened).
+    for (const key of kit.storyboard.QUESTIONS) assert.ok((panel(key).replace(/<details[\s\S]*?<\/details>/g, "").match(/data-qube-button="primary"/g) || []).length <= 1, key);
     assert.strictEqual((panel("choose").match(/data-qube-button="primary"/g) || []).length, 0);
     assert.ok(!/<button[^>]*type="submit"[^>]*disabled/.test(html));
   });
@@ -470,6 +598,10 @@ describe("express: the storyboard and the assets", () => {
     const app = storyboardApp();
     const found = await request(app, { path: "/app/qube/storyboard/rows/search?field=records.income_account&q=sales&row=customer_ref", headers: signedIn });
     assert.deepStrictEqual(JSON.parse(found.text).map((m) => m.label), ["Sales", "Sales:Signs"]);
+    // A column whose kind differs by row: only that row's kind (QuBe Sync's search scopes by row).
+    const search = async (row) => JSON.parse((await request(app, { path: `/app/qube/storyboard/rows/search?field=records.list_id&q=&row=${encodeURIComponent(row)}`, headers: signedIn })).text).map((m) => m.label);
+    assert.deepStrictEqual(await search("customer_ref"), ["Riverbend Electric", "Riverbend Supply Co.", "Lone Star Supply"]);
+    assert.deepStrictEqual(await search("invoice_line_add.0.item_ref"), ["Vinyl Banner 3x6", "Hardware Kit"]);
     const body = "choice=rename&data%5Bname%5D=x";
     const posted = await request(app, { method: "POST", path: "/app/qube/storyboard/name_clash/answer", body, headers: { ...signedIn, "content-type": "application/x-www-form-urlencoded" } });
     assert.deepStrictEqual([posted.status, posted.headers.location], [303, "/app/qube/storyboard/name_clash?sent=none"]);
