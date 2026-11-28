@@ -185,6 +185,18 @@ function storeTests(makeStore, options) {
       assert.strictEqual(again.question, null);
     });
 
+    it("writes the updatedAt a run update gives (each start stamps one), and now when it gives none", async () => {
+      const store = await makeStore();
+      const connection = await withConnection(store);
+      const made = await withRun(store, connection);
+      const later = new Date(Date.now() + 3600 * 1000);
+      assert.strictEqual((await store.updateRun(made.id, { updatedAt: later })).updatedAt.getTime(), later.getTime());
+      assert.strictEqual((await store.getRun(made.id)).updatedAt.getTime(), later.getTime());
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const bumped = await store.updateRun(made.id, { state: "running" });
+      assert.ok(bumped.updatedAt.getTime() > made.updatedAt.getTime() && bumped.updatedAt.getTime() < later.getTime());
+    });
+
     it("keeps reference unique", async () => {
       const store = await makeStore();
       const connection = await withConnection(store);
@@ -330,6 +342,36 @@ function storeTests(makeStore, options) {
     }
   });
 
+  // The kit holds a run's links for its handler with an AsyncLocalStorage (an old company file's
+  // work): a store must call back within the caller's async context, as plain promises do.
+  describe("store: async context", () => {
+    it("runs the callbacks of once, transaction and the locks in the caller's async context, and a later call outside it doesn't see it", async () => {
+      const { AsyncLocalStorage } = require("async_hooks");
+      const als = new AsyncLocalStorage();
+      const store = await makeStore();
+      const connection = await withConnection(store);
+      const run = await withRun(store, connection);
+      const request = await withRequest(store, connection);
+      const seen = [];
+      const look = (name) => () => {
+        seen.push([name, als.getStore()]);
+        return Promise.resolve();
+      };
+      await als.run("held", async () => {
+        await store.transaction(look("transaction"));
+        await store.once(run.id, "d-1", look("once"));
+        await store.withRunLock(run.id, look("withRunLock"));
+        await store.withConnectionLock(connection.id, look("withConnectionLock"));
+        await store.withRequestLock(request.id, look("withRequestLock"));
+      });
+      assert.deepStrictEqual(seen, ["transaction", "once", "withRunLock", "withConnectionLock", "withRequestLock"].map((name) => [name, "held"]));
+      seen.length = 0;
+      await store.transaction(look("later"));
+      await store.withRunLock(run.id, look("later lock"));
+      assert.deepStrictEqual(seen, [["later", undefined], ["later lock", undefined]]);
+    });
+  });
+
   describe("store: notifications", () => {
     it("runs once per run and delivery id, and answers whether it ran", async () => {
       const store = await makeStore();
@@ -451,6 +493,15 @@ function storeTests(makeStore, options) {
       assert.deepStrictEqual(await ids({ connectionId: connection.id, state: "review" }), [String(second.id)]);
       assert.deepStrictEqual(await ids({ connectionId: connection.id, state: "stale" }), []);
       assert.strictEqual((await store.findQuickbooksRecords({ connectionId: connection.id })).length, 2);
+    });
+
+    it("finds nothing for an id that isn't one of its ids, or isn't an id at all", async () => {
+      const store = await makeStore();
+      const connection = await withConnection(store);
+      const made = await record(store, connection);
+      for (const id of ["abc", `${made.id}abc`, "-1", "", "999999"]) {
+        assert.deepStrictEqual(await store.findQuickbooksRecords({ connectionId: connection.id, id }), [], JSON.stringify(id));
+      }
     });
 
     it("counts the rows where matches, lists their kinds, and finds one by id", async () => {

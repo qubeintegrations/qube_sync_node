@@ -271,6 +271,14 @@ describe("kit: the question's button row and fields", () => {
     assert.deepStrictEqual(kit.answerData(choice, form).records, { 0: { action: "use", taxable: true }, 1: { action: "create" } });
   });
 
+  it("treats an array as unreadable when the row keys aren't exactly 0..n-1, so nothing lands on the wrong row", () => {
+    const qs = require(require.resolve("qs", { paths: [require.resolve("express")] }));
+    const choice = { id: "proceed", fields: [{ name: "records", type: "rows", columns: [{ name: "action", type: "string" }], rows: [{ key: "1", columns: ["action"] }, { key: "2", columns: ["action"] }] }] };
+    const form = qs.parse("choice=proceed&data[records][1][action]=use&data[records][2][action]=create");
+    assert.ok(Array.isArray(form.data.records)); // qs compacts it to indexes 0 and 1
+    assert.deepStrictEqual(kit.answerData(choice, form).records, { 1: {}, 2: {} });
+  });
+
   it("browses a search with an empty box, and still asks nothing for one letter", async () => {
     const { run } = await asking(sample("near_match"));
     support.answer(support.data([{ value: "1", label: "Acme" }]));

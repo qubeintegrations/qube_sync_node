@@ -303,6 +303,7 @@ export interface Store {
 
   createRun(fields: NewRun): Promise<RunRow>;
   getRun(id: RowId): Promise<RunRow | null>;
+  /** Writes the updatedAt it's given (each start stamps one), else now. */
   updateRun(id: RowId, changes: Partial<RunRow>): Promise<RunRow | null>;
   /** A record's newest run of an operation (createdAt, then id, descending), or null; with connectionId, on that connection only. */
   latestRun(recordType: string, recordId: string, operation: string, options?: { connectionId?: RowId }): Promise<RunRow | null>;
@@ -331,7 +332,6 @@ export interface Store {
   deleteConnection(id: RowId): Promise<unknown>;
   /** Whether the connection has a run whose state isn't one of endedStates, or a request with no endedAt. */
   hasWorkGoing(connectionId: RowId, options: { endedStates: readonly string[]; ignoringOperationPrefix?: string | null }): Promise<boolean>;
-  /** How many of the connection's requests of operation are in states, made at or after since (when given). */
   /** A connection's requests of operation made at or after since (when given), newest first (id descending), at most limit. */
   recentRequests(where: { connectionId: RowId; operation: string; since?: Date | null; limit: number }): Promise<QueuedRequestRow[]>;
 
@@ -348,6 +348,7 @@ export interface Store {
 
   createRequest(fields: NewQueuedRequest): Promise<QueuedRequestRow>;
   getRequest(id: RowId): Promise<QueuedRequestRow | null>;
+  /** Writes the updatedAt it's given (each queue stamps one; a link check's touch), else now. */
   updateRequest(id: RowId, changes: Partial<QueuedRequestRow>): Promise<QueuedRequestRow | null>;
   /** A record's newest request of a slug (createdAt, then id, descending), or null; with connectionId, on that connection only. */
   latestRequest(recordType: string, recordId: string, operation: string, options?: { connectionId?: RowId }): Promise<QueuedRequestRow | null>;
@@ -403,6 +404,8 @@ export declare const OldFileWork: {
   settleRequest(row: QueuedRequest | QueuedRequestRow | null | undefined, connection: Connection): Promise<void | null>;
   checkHeldLinks(connection: Connection): Promise<void>;
   lastSent(row: { createdAt: Date | null; updatedAt: Date | null }): number;
+  /** Throws OldFileWorkPending for row, saying why. */
+  pending(row: RunRow | QueuedRequestRow, why: string): never;
 };
 /** Operation.start was given a connection QuBe Sync hasn't made yet (no qubeId). */
 export declare class NotConnected extends TypeError {}

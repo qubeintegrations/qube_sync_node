@@ -12,8 +12,13 @@ kit's store contract grows too (below).
 store"; `schema.sql` has them) and gives its store `updateQuickbooksRecords(where, changes)`,
 `countQuickbooksRecords(where)`, `quickbooksRecordKinds(where)`, `recentRequests(where)`,
 `deleteSyncMarks(connectionId)`, `hasWorkGoing`'s `ignoringOperationPrefix`,
-and `findQuickbooksRecords`' `where.state` and `where.id`; `updateRequest` must write the
-`updatedAt` it's given (a link check's back-off reads it). Every link read filters on the new
+and `findQuickbooksRecords`' `where.state` and `where.id` (an id that isn't one finds nothing);
+`updateRun` and `updateRequest` must write the `updatedAt` they're given (each start and queue
+stamps one; the old-file and link-check windows read it); and every callback a store takes
+(`transaction`, `once`, the locks) must run in the caller's async context, as plain promises do (the
+old-file link hold is an `AsyncLocalStorage`). `connection.link` can now resolve to `null` (inside
+an old company file's handler, when a current link stands): code that reads its result checks for
+it. Every link read filters on the new
 columns, so without them every sync fails, and `configure` refuses a store without the five new
 methods. Run `qubesync/kit/store-tests` against your store.
 

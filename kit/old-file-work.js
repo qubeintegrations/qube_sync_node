@@ -160,7 +160,8 @@ async function findByReference(run, connection) {
   const found = (Array.isArray(listed) ? listed : []).find((made) => isObject(made) && made.reference === run.reference);
   if (!found) return null;
   const links = isObject(found.links) ? found.links : {};
-  await run.update({ qubeRunId: found.id === undefined ? null : String(found.id), runUrl: links.self || null, cancelUrl: links.cancel || null });
+  // Its own updatedAt: finding it isn't a send, so the one-day window keeps counting from the last one.
+  await run.update({ qubeRunId: found.id === undefined ? null : String(found.id), runUrl: links.self || null, cancelUrl: links.cancel || null, updatedAt: toDate(run.updatedAt) || new Date() });
   return found;
 }
 

@@ -146,15 +146,23 @@ class Connection {
   // Runs fn with link writing its rows stale on this connection (reason is logged), whichever
   // Connection object reaches it (kept per connection id, for fn's async context): for the old
   // company file's answers, so LinkCheck looks them up on the file it opens now.
+  // The hold ends when fn's promise settles: work fn leaves running (a timer, an un-awaited call)
+  // writes as usual after that, as qube_rails' thread-local hold does.
   async holdingLinks(reason, fn) {
     const held = heldLinks.getStore() || {};
-    return heldLinks.run({ ...held, [String(this.id)]: String(reason) }, fn);
+    const hold = { reason: String(reason), active: true };
+    try {
+      return await heldLinks.run({ ...held, [String(this.id)]: hold }, fn);
+    } finally {
+      hold.active = false;
+    }
   }
 
   /** Why link writes stale here now, or null. */
   linksHeldReason() {
     const held = heldLinks.getStore();
-    return held && Object.prototype.hasOwnProperty.call(held, String(this.id)) ? held[String(this.id)] : null;
+    const hold = held && Object.prototype.hasOwnProperty.call(held, String(this.id)) ? held[String(this.id)] : null;
+    return hold && hold.active ? hold.reason : null;
   }
 
   setUp() {
@@ -461,7 +469,11 @@ class Connection {
     const linkId = link !== null && typeof link === "object" ? link.id : link;
     const found = blank(linkId) ? [] : await tx.findQuickbooksRecords({ connectionId: this.id, id: String(linkId), state: "review" }, { limit: 1, lock: true });
     const rows = only(found, "review").filter((row) => String(row.id) === String(linkId));
-    if (rows.length === 0) throw new TypeError(`QuBe Sync: link ${JSON.stringify(linkId)} isn't under review on connection ${this.id}`);
+    if (rows.length === 0) {
+      const err = new TypeError(`QuBe Sync: link ${JSON.stringify(linkId)} isn't under review on connection ${this.id}`);
+      err.code = "not_under_review";
+      throw err;
+    }
     return rows[0];
   }
 

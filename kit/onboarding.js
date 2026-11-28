@@ -111,7 +111,7 @@ async function settleLink({ request, id, linkId, how } = {}) {
     try {
       await (how === "confirm" ? connection.confirmLink(link) : connection.rejectLink(link));
     } catch (err) {
-      if (!(err instanceof TypeError)) throw err; // settled meanwhile
+      if (!(err && err.code === "not_under_review")) throw err; // settled meanwhile (a second click)
     }
   }
   return { status: 303 };

@@ -435,6 +435,25 @@ describe("express: connect", () => {
       assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), null);
     });
 
+    it("answers 404 for a link id that matches nothing or isn't an id, and lets any other error from settling through", async () => {
+      reset();
+      const account = tables.Account.add();
+      const connection = await makeConnection(account, { qubeId: "q-1" });
+      const link = await underReview(connection, tables.Customer.add({ name: "Riverbend Electric" }));
+      for (const bad of ["abc", `${link.id}abc`, "999"]) {
+        assert.strictEqual((await request(app(), form(`/quickbooks/connections/${connection.id}/links/${bad}/confirm`, {}, account))).status, 404, bad);
+      }
+      const real = kit.Connection.prototype.confirmLink;
+      kit.Connection.prototype.confirmLink = async () => {
+        throw new TypeError("a store bug");
+      };
+      try {
+        await assert.rejects(kit.settleLink({ request: { account }, id: connection.id, linkId: link.id, how: "confirm" }), /a store bug/);
+      } finally {
+        kit.Connection.prototype.confirmLink = real;
+      }
+    });
+
     it("goes back, changing nothing, for a link settled already (a second click, or another tab)", async () => {
       reset();
       const account = tables.Account.add();

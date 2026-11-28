@@ -487,7 +487,7 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `createConnection(fields)` / `getConnection(id)` / `updateConnection(id, changes)` | a `qube_connections` row; `update` answers the row as written, or `null` |
 | `ownedBy(ownerType, ownerId)` | an owner's connections, newest first |
 | `withConnectionLock(id, fn)` | `fn(tx, row)` in a transaction holding the row's lock (`SELECT ... FOR NO KEY UPDATE`), with the row as it is now or `null`; re-entrant in its own transaction |
-| `createRun(fields)` / `getRun(id)` / `updateRun(id, changes)` | a `qube_runs` row |
+| `createRun(fields)` / `getRun(id)` / `updateRun(id, changes)` | a `qube_runs` row; `updateRun` writes the `updatedAt` it's given (each start stamps one), else now |
 | `latestRun(recordType, recordId, operation, { connectionId })` | a record's newest run of an operation (on that connection, with `connectionId`), or `null` |
 | `withRunLock(id, fn)` | as `withConnectionLock`, for a run |
 | `once(runId, deliveryId, fn)` | runs `fn` unless the run has taken that delivery id (`qube_notifications`), in the same transaction, and answers whether it ran |
@@ -510,7 +510,12 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `findRequestDeliveries(requestId)` | a request's deliveries, in id order |
 
 A write that breaks one of `schema.sql`'s unique keys throws `StoreConflict`. An id from a URL
-that isn't a valid id (`"abc"`) finds nothing. Check your store with the suite, from a test file of
+that isn't a valid id (`"abc"`, for a row or `findQuickbooksRecords`' `where.id`) finds nothing.
+Every callback a store takes (`transaction`, `once` and the three locks) must run in the caller's
+async context, as a plain promise chain does: the kit holds an old company file's links for its
+handler with an `AsyncLocalStorage`, and a driver that calls back from a pooled socket's own
+context would lose it (the old file's links would be written current, a new file's held). The suite
+checks it. Check your store with the suite, from a test file of
 its own; with `query`, it checks the [sync status SQL conditions](#sync-status) on your database
 too:
 
@@ -813,8 +818,9 @@ dropped.
 - Its late events are still applied (state, outcome, revision) and your handlers still run. No sync
   mark advances, and `connection.link` (so `linkReferences` too) writes its link stale, with the id
   the answer gave, however the handler reaches the connection (`connection.holdingLinks(reason,
-  fn)`, per connection id for the handler's async context). A held link never displaces a current
-  one: then nothing is written and `link` resolves to `null`. Once the connection is connected,
+  fn)`, per connection id for the handler's async context, until the handler's promise settles:
+  work it leaves running links as usual, as qube_rails' thread-local hold does). A held link never
+  displaces a current one: then nothing is written and `link` resolves to `null`. Once the connection is connected,
   `LinkCheck` looks the stale links up on the open file: an old file's id goes missing, one the open
   file has is current again. A completed old run then counts for the sync status once its record's
   link is current.

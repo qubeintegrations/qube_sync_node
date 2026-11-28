@@ -351,6 +351,46 @@ describe("kit: starting a record whose last run is from before the change", () =
   });
 });
 
+describe("kit: old-file windows and holds", () => {
+  it("doesn't restart the one-day window when it finds an unconfirmed run by its reference", async () => {
+    const { connection, invoice } = await setup();
+    const old = await makeRun(invoice, connection, { state: "starting" }); // its start's answer was lost
+    const after = await switchFile(connection);
+    const remote = { id: "run-q-old", state: "completed", reference: old.reference, outcome: "added", revision: 4, workflow: "add_transaction", output: { record: { txn_id: "T-1", ref_number: "1001" } }, links: {} };
+    route({
+      [`GET ${RUNS}`]: data([remote]),
+      [`GET ${RUNS}/run-q-old`]: data(remote),
+      [`POST ${RUNS}/run-q-old/redeliver`]: data({}, 202),
+      [`GET ${INVOICES}`]: data({ id: "check-q-1", state: "queued" }, 202),
+    });
+    travel(2 * kit.OldFileWork.DELIVERY_WINDOW_MS); // first sent again two days after its last send
+    await assert.rejects(CreateInvoice.start(invoice, after), kit.LinkBeingChecked); // its ending applied, its link checked
+    const ended = await kit.Run.get(old.id);
+    assert.deepStrictEqual([ended.state, ended.qubeRunId, ended.outcome], ["completed", "run-q-old", "added"]);
+  });
+
+  it("ends the hold when the handler settles: work it leaves running links as usual", async () => {
+    let later = null;
+    class Leaver extends CreateInvoice {
+      static slug = "leaver";
+      async ended() {
+        const customer = [...tables.Customer.rows.values()][0];
+        await this.connection.link(customer, { kind: "customer", qbId: "80-HELD" });
+        const { id } = this.connection;
+        later = new Promise((resolve) => setTimeout(async () => resolve(await (await kit.Connection.get(id)).link(tables.Invoice.add({ number: "9" }), { kind: "invoice", qbId: "T-LATER" })), 30));
+      }
+    }
+    const { connection, invoice } = await setup({ operations: { create_invoice: CreateInvoice, find_customer: FindCustomer, leaver: Leaver } });
+    route({ [`GET ${CUSTOMERS}`]: data({ id: "check-q-1", state: "queued" }, 202) });
+    const old = await makeRun(invoice, connection, { operation: "leaver" });
+    await switchFile(connection);
+    await deliver(old, completedBody(old));
+    assert.ok((await rows(connection, { qbId: "80-HELD" }))[0].staleSince instanceof Date); // held while it ran
+    const leftover = await later;
+    assert.strictEqual(leftover.staleSince, null); // after it settled: as usual
+  });
+});
+
 describe("kit: retrying an old start", () => {
   it("refuses, as before, a retry of one that has ended, and one whose record is gone", async () => {
     const { connection, invoice, account } = await setup();
