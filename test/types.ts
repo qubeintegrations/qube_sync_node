@@ -69,6 +69,7 @@ function handle(event: WebhookEvent): string | null {
       return event.deliveryId;
     }
     case "connection":
+      if (event.companyFileChanged || event.connected || event.setupCancelled || event.stalled || event.resumed) void event.event;
       return event.newerThan(undefined) ? event.connectionId : event.stallReason;
     case "name_index":
       return event.connectionId;
@@ -222,3 +223,7 @@ useClient().catch((error: unknown) => {
     void error.errors;
   }
 });
+
+import { OPERATIONS, DIGEST } from "qubesync/operations/index";
+const idParam: "list_id" | "txn_id" | null = OPERATIONS["invoice.query"].idParam;
+void [idParam, DIGEST];

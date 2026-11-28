@@ -279,6 +279,15 @@ describe("events", () => {
     assert.strictEqual(stalled.connection.name, "Riverbend Electric");
     assert.strictEqual(parse(eventCase("connection.resumed").body).stallReason, null);
 
+    const changed = parse(eventCase("connection.company_file_changed").body);
+    assert.ok(changed instanceof ConnectionEvent);
+    assert.deepStrictEqual([changed.connectionId, changed.revision, changed.dedupeKey], ["0196a1c0-0000-7000-8000-00000000c001", 5, "0196a1c0-0000-7000-8000-00000000b005"]);
+    assert.deepStrictEqual([changed.companyFileChanged, changed.connected], [true, false]);
+    for (const [name, key] of [["connected", "connected"], ["setup_cancelled", "setupCancelled"], ["stalled", "stalled"], ["resumed", "resumed"]]) {
+      const other = parse(JSON.stringify({ event: `connection.${name}` }));
+      assert.deepStrictEqual([other[key], other.companyFileChanged], [true, false], name);
+    }
+
     const ready = parse(eventCase("name_index.ready").body);
     assert.strictEqual(ready.connectionId, "0196a1c0-0000-7000-8000-00000000c001");
     assert.strictEqual(ready.nameIndex.records, 1240);

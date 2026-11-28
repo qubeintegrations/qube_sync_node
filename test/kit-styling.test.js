@@ -40,7 +40,7 @@ describe("styling: the view-models", () => {
     const view = question(p);
     assert.strictEqual(view.message, p.message);
     assert.strictEqual(view.token, "Vq3kT9xRb2LmW8sZ");
-    assert.deepStrictEqual(view.details, [{ label: "Customer", value: "Riverbend" }]);
+    assert.deepStrictEqual(view.details, []);
     assert.deepStrictEqual(view.choices.map((c) => c.id), ["use:1", "use", "none", "cancel"]);
     assert.strictEqual(view.choices[0].detail, "similar name");
     assert.strictEqual(view.choices[0].actionUrl, "/q/1");
@@ -49,7 +49,7 @@ describe("styling: the view-models", () => {
     const field = view.choices[1].fields[0];
     assert.deepStrictEqual(
       [field.type, field.name, field.inputName, field.domId, field.label, field.required],
-      ["search", "list_id", "data[list_id]", "qube-Vq3kT9xRb2LmW8sZ-1-list_id", "The one to use", true]
+      ["search", "list_id", "data[list_id]", "qube-Vq3kT9xRb2LmW8sZ-1-list_id", "Not listed? Search QuickBooks", true]
     );
     assert.deepStrictEqual([field.searchUrl, field.searchField, field.kind, field.piece, field.labelled], ["/q/1/search", "list_id", "customer", "fields/search", true]);
   });
@@ -247,7 +247,7 @@ describe("styling: uiClasses and pieces", () => {
     assert.ok(html.includes(`<span class="qube-pick-detail muted">`));
     assert.ok(html.includes(`<div class="qube-choice-divider or" role="separator">`));
     assert.ok(html.includes(`<div class="qube-choice-footer actions">`));
-    assert.ok(html.includes(`class="qube-choice-button btn-2" data-qube-button="secondary">None of these`));
+    assert.ok(html.includes(`class="qube-choice-button btn-2" data-qube-button="secondary">It&#39;s not in QuickBooks`));
     assert.ok(html.includes(`class="qube-choice-button btn-link" data-qube-button="ghost">Cancel`));
   });
 

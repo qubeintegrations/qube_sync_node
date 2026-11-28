@@ -850,6 +850,13 @@ describe("Client: every generated operation", () => {
     assert.deepStrictEqual(Object.keys(OPERATIONS), manifest.operations.map((op) => op.id).sort());
   });
 
+  it("says which id list each query looks records up by", () => {
+    const idParam = (id) => OPERATIONS[id].idParam;
+    assert.deepStrictEqual(["customer.query", "item_service.query", "invoice.query", "journal_entry.query"].map(idParam), ["list_id", "list_id", "txn_id", "txn_id"]);
+    assert.deepStrictEqual(["company.query", "preferences.query", "customer.create"].map(idParam), [null, null, null]);
+    assert.deepStrictEqual([...new Set(Object.values(OPERATIONS).map((e) => e.idParam))].sort(), ["list_id", "txn_id", null].sort());
+  });
+
   it("carries the manifest's digest, as QuBe Sync names it in operations_digest", () => {
     const bytes = require("node:fs").readFileSync(require("node:path").join(__dirname, "fixtures", "operations.json"));
     const hex = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
