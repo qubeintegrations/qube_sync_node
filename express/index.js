@@ -172,10 +172,12 @@ function connect(options) {
 
 // A kit result: a redirect (303 with no location: back to the page, with its error kept for the
 // page to show once), or a status with its plain-text message.
-function send(req, res, { status, location, error, message }) {
+function send(req, res, { status, location, error, message, refusal }) {
   if (location) return res.redirect(status, location);
   if (status === 303) {
-    if (error) keepError(req, res, error);
+    // A refused answer goes back to its question with what was typed; its message is the refusal's.
+    if (refusal) keepRefusal(req, res, refusal);
+    else if (error) keepError(req, res, error);
     return res.redirect(303, back(req));
   }
   if (message) return res.status(status).type("text/plain").send(message);
@@ -216,6 +218,46 @@ function takeError(req, res) {
   if (text === null) return null;
   res.clearCookie(ERROR_COOKIE, { path: "/" });
   return text === "" ? null : text;
+}
+
+const REFUSAL_COOKIE = "qube_refusal";
+const REFUSAL_KEY = "qubeRefusal";
+
+// The same places as an error, as JSON: { token, choice, message, values }.
+function keepRefusal(req, res, refusal) {
+  const text = JSON.stringify({ ...refusal, message: String(refusal.message || "").slice(0, MAX_ERROR_LENGTH) });
+  if (typeof req.flash === "function") return req.flash(REFUSAL_KEY, text);
+  if (hasSession(req)) {
+    req.session[REFUSAL_KEY] = text;
+    return undefined;
+  }
+  res.cookie(REFUSAL_COOKIE, text, { path: "/", httpOnly: true, sameSite: "lax", maxAge: 60 * 1000, secure: req.secure });
+  return undefined;
+}
+
+/**
+ * A refused answer the question route sent the user back with ({ token, choice, message, values }),
+ * or null; taken once, so pass it to renderQuestion's refusal option. The question shows its
+ * message, marks the choice's fields invalid and fills them with what was typed.
+ */
+function takeRefusal(req, res) {
+  let text = null;
+  if (typeof req.flash === "function") [text] = req.flash(REFUSAL_KEY) || [];
+  if (!text && hasSession(req) && req.session[REFUSAL_KEY]) {
+    text = req.session[REFUSAL_KEY];
+    delete req.session[REFUSAL_KEY];
+  }
+  if (!text) {
+    text = cookieValue(req, REFUSAL_COOKIE);
+    if (text !== null) res.clearCookie(REFUSAL_COOKIE, { path: "/" });
+  }
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch (_ignored) {
+    return null;
+  }
 }
 
 // express-session's, or any session middleware's object.
@@ -349,7 +391,7 @@ function storyboard(options) {
     "/qube/storyboard/:screen/search",
     handler(async (req, res) => {
       const screen = screenOf(req, res);
-      if (screen) res.json(board.matches(screen, req.query.field, req.query.q));
+      if (screen) res.json(board.matches(screen, req.query.field, req.query.q, typeof req.query.row === "string" ? req.query.row : null));
     })
   );
   router.post(
@@ -401,4 +443,4 @@ function back(req) {
   return "/";
 }
 
-module.exports = { webhooks, connect, questions, storyboard, takeError, redirectBack };
+module.exports = { webhooks, connect, questions, storyboard, takeError, takeRefusal, redirectBack };

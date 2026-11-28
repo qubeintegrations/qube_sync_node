@@ -100,7 +100,7 @@ class Operation {
 
   // A reused run: its start sent again while QuBe Sync hasn't confirmed it, else as it is.
   static async #resume(run) {
-    if (run.state === "starting" && blank(run.qubeRunId)) return Operation.#sendStart.call(this, run, run.input);
+    if (Operation.RETRYABLE_STATES.includes(run.state) && blank(run.qubeRunId)) return this.retryStart(run);
     return run;
   }
 
@@ -109,11 +109,15 @@ class Operation {
   // start it took with the run that start made (201, Idempotent-Replayed: true) rather than
   // starting another, for as long as that run is kept (60 days after it ends); a start it never
   // took starts now. Resolves to the run; a run already answered is returned as it is.
+  // One refused as realtime_required is sent again too, once the connection is upgraded: QuBe Sync
+  // stored nothing for it.
   static async retryStart(run) {
     if (!blank(run.qubeRunId)) return run;
-    if (run.state !== "starting") {
-      throw new TypeError(`QuBe Sync: run ${run.id} is ${run.state}: only a start that got no answer is sent again`);
+    if (!Operation.RETRYABLE_STATES.includes(run.state)) {
+      throw new TypeError(`QuBe Sync: run ${run.id} is ${run.state}: only a start that got no answer, or one refused as realtime_required, is sent again`);
     }
+    if (run.connection && run.connection.standard()) throw new RealtimeRequired(t("status.realtime_required"));
+    if (run.state === "realtime_required") await run.update({ state: "starting", error: null });
 
     return Operation.#sendStart.call(this, run, run.input);
   }
@@ -126,8 +130,13 @@ class Operation {
         webhookUrl: run.webhookUrl(),
       });
     } catch (err) {
+      if (err instanceof APIError && err.status === 422 && err.code === "realtime_required") {
+        const refused = Operation.#realtimeRequired(err);
+        // Kept, not failed: retryStart sends it once the connection is upgraded.
+        await run.update({ state: "realtime_required", error: { code: "realtime_required", detail: refused.message } });
+        throw refused;
+      }
       if (Operation.#refused(err)) await Operation.#markFailed(run, err);
-      if (err instanceof APIError && err.code === "realtime_required") throw Operation.#realtimeRequired(err);
       throw err;
     }
     await Operation.#recordStart(run, started !== null && typeof started === "object" ? started : {});
@@ -311,11 +320,13 @@ class Operation {
   // After your user's choice is in: the question is forgotten, unless the run has asked another
   // since (its token is the question's own). taken: QuBe Sync took the answer, so the run is
   // running again until its next webhook (which waits on the Web Connector's next poll).
-  async answered(token, { taken = false } = {}) {
+  // cancelling: the answer was its cancel, so it reads "Cancelling…" (state "cancelling", the
+  // kit's own) until the next event.
+  async answered(token, { taken = false, cancelling = false } = {}) {
     const row = await this.run.store.withRunLock(this.run.id, (tx, locked) => {
       const question = locked ? new Run(locked).openQuestion() : null;
       if (!question || question.token !== token) return locked;
-      return tx.updateRun(locked.id, { question: null, links: null, ...(taken ? { state: "running" } : {}) });
+      return tx.updateRun(locked.id, { question: null, links: null, ...(taken ? { state: cancelling ? "cancelling" : "running" } : {}) });
     });
     if (row) Object.assign(this.run, row);
   }
@@ -499,5 +510,8 @@ function refusalText(errors) {
 function asJson(value) {
   return value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
+
+// Starts retryStart sends again: one that got no answer, and one refused as realtime_required.
+Operation.RETRYABLE_STATES = Object.freeze(["starting", "realtime_required"]);
 
 module.exports = { Operation };

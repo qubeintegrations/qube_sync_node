@@ -121,7 +121,7 @@ export interface RunRow {
   qubeRunId: string | null;
   input: unknown;
   revision: number;
-  /** starting, running, awaiting_input, completed, failed or cancelled */
+  /** starting, running, awaiting_input, completed, failed or cancelled; the kit's own realtime_required (a start refused for a standard connection) and cancelling (a cancel taken, until the next event) */
   state: string;
   outcome: string | null;
   /** A sentence, or { code, message, detail }, as the failed event carried it. */
@@ -703,6 +703,8 @@ export declare class Run implements RunRow {
   webhookUrl(): string;
   ended(): boolean;
   failed(): boolean;
+  /** A start QuBe Sync refused because the connection is standard: not ended; retryStart sends it once upgraded. */
+  realtimeRequired(): boolean;
   /** Cancelled, or completed on a "cancelled" outcome. */
   cancelled(): boolean;
   /** Still "starting" a minute after it was written. */
@@ -784,7 +786,10 @@ export declare class Operation<R extends QubeRecord = QubeRecord> {
    */
   static start<R extends QubeRecord>(this: new (record: R, run: Run) => Operation<R>, record: R, connection: Connection | ConnectionRow): Promise<Run>;
   /** Sends a start that got no answer again, with the same reference; a run already answered is returned as it is. */
+  /** A start that got no answer, or one refused as realtime_required, sent again with the same reference. */
   static retryStart(run: Run): Promise<Run>;
+  /** "starting" and "realtime_required". */
+  static RETRYABLE_STATES: readonly string[];
   /** Your record, by the id its run keeps. Leave it out to use the findRecord setting. */
   static findRecord(id: string): Promise<any>;
   /** The run's record: findRecord when written, else the findRecord setting's. */
@@ -815,7 +820,8 @@ export declare class Operation<R extends QubeRecord = QubeRecord> {
   /** Links each reference an ending carries to the record your function returns for it (null skips it). */
   linkReferences(event: WorkflowRunEvent | { output?: unknown }, recordFor: (path: string, entry: QubeReference) => Awaitable<QubeRecord | null | undefined>): Promise<QuickbooksRecordRow[]>;
   /** Forgets the question once answered, unless the run has asked another since; taken: QuBe Sync took the answer, so the run is running again. */
-  answered(token: string, options?: { taken?: boolean }): Promise<void>;
+  /** taken: QuBe Sync has the answer, so the run reads as running ("cancelling" with cancelling, for a cancel) until its next event. */
+  answered(token: string, options?: { taken?: boolean; cancelling?: boolean }): Promise<void>;
   /** When this connection's last completed run of the operation's workflow started, or null: a sync's since. */
   lastSyncedAt(): Promise<Date | null>;
   /** The value without its null and undefined values, at every depth: typed as WithoutNils<T>. */
@@ -1026,6 +1032,8 @@ export declare const RUNS_GOING: string;
 export declare const DISCONNECT_NO_ANSWER: string;
 
 export declare const QUESTION_CHANGED: string;
+/** QuBe Sync said the question was answered or asked again since (a 409 or 400): the run reads as running. */
+export declare const MOVED_ON: string;
 export declare const NOT_STARTING: string;
 /** redeliver's message key for a run that doesn't look stuck. */
 export declare const NOT_QUIET: string;
@@ -1073,12 +1081,12 @@ export type UiPiece =
   | "question" | "message" | "details" | "choice" | "choice_detail" | "choice_description" | "field" | "label" | "input" | "select" | "checkbox"
   | "button" | "button_secondary" | "search" | "search_results" | "search_result" | "status" | "summary" | "detail" | "error"
   | "rows" | "row" | "row_header" | "segmented" | "segment" | "row_fields" | "use_for_all" | "stall"
-  | "picks" | "pick" | "pick_detail" | "pick_action" | "reason" | "button_ghost" | "choice_footer" | "choice_divider";
+  | "picks" | "pick" | "pick_detail" | "pick_action" | "reason" | "button_ghost" | "choice_footer" | "choice_divider" | "choice_actions";
 
 export type UiClasses = Partial<Record<UiPiece, string | readonly string[]>>;
 
 export type PieceName =
-  | "question" | "message" | "details" | "picks" | "pick" | "choice" | "footer" | "field"
+  | "question" | "message" | "details" | "picks" | "pick" | "choice" | "submit" | "exit_button" | "footer" | "disclosure" | "inline_search" | "field"
   | "fields/text" | "fields/number" | "fields/boolean" | "fields/select" | "fields/search" | "fields/rows"
   | "rows/row" | "rows/cell" | "rows/segmented"
   | "run_status/status" | "run_status/summary" | "run_status/detail" | "run_status/stall" | "run_status/retry" | "run_status/redeliver"
@@ -1142,9 +1150,26 @@ export interface OptionView {
   label: string;
 }
 
+/** A refused answer kept for the page (takeRefusal): shown in its question, with what was typed. */
+export interface QuestionRefusal {
+  token: string;
+  choice: string;
+  message: string;
+  /** What was typed in the choice's text, number, boolean and select fields, by name (none over 1,000 characters in all). */
+  values: Record<string, string>;
+}
+
+export type ChoiceRole = "pick" | "search" | "decline" | "cancel" | "answer";
+
 export declare class QuestionView {
-  static fromRun(run: Run | null | undefined, options?: { urls?: Urls; error?: string | null }): QuestionView | null;
-  constructor(prompt: QubePrompt, options: { actionUrl: string; searchUrl: string; error?: string | null });
+  static fromRun(
+    run: Run | null | undefined,
+    options?: { urls?: Urls; error?: string | null; refusal?: QuestionRefusal | null; messages?: Readonly<Record<string, string>> }
+  ): QuestionView | null;
+  constructor(
+    prompt: QubePrompt,
+    options: { actionUrl: string; searchUrl: string; error?: string | null; refusal?: QuestionRefusal | null; messages?: Readonly<Record<string, string>> }
+  );
   readonly prompt: QubePrompt;
   readonly message: string;
   readonly token: string;
@@ -1152,28 +1177,88 @@ export declare class QuestionView {
   readonly choices: ChoiceView[];
   readonly actionUrl: string;
   readonly searchUrl: string;
-  /** A refusal to show above it, or null. */
+  /** A refusal to show above it (the refusal's message when it's this question's), or null. */
   readonly error: string | null;
+  /** The refused choice's id, when the refusal is this question's. */
+  readonly refusedChoice: string | null;
+  readonly refusedValues: Record<string, string>;
+  /** The offered records, a slot per search box (PickedView), then the rest. */
   readonly picks: ChoiceView[];
   readonly forms: ChoiceView[];
+  /** A search beside offered records: its box under them. */
+  readonly searches: ChoiceView[];
+  /** A decline beside offered records with no row of its own: a button just under them. */
+  readonly alongside: ChoiceView[];
+  /** The forms after a promoted row (a name clash's rename), behind "or <its label>…". */
+  readonly disclosed: ChoiceView[];
+  /** Cancel last. */
   readonly exits: ChoiceView[];
   /** Neither picks nor forms: one row, the first choice primary. */
   readonly plain: boolean;
+  /** The one form whose button row also holds the exits, or null. */
+  readonly joinedForm: ChoiceView | null;
+  readonly offeredCount: number;
+  /** Whether QuBe Sync said each choice's role. */
+  readonly roles: boolean;
+  readonly matches: boolean;
+  /** The refusal message's id, which a refused choice's fields point at. */
+  readonly errorId: string;
+  divided(choice: ChoiceView, n: number): boolean;
+  midSentence(label: string): string;
+  /** One of the kit's words for this question (question.<key>). */
+  uiText(key: string, vars?: Record<string, unknown>): string;
+}
+
+export interface FactView {
+  label: string;
+  value: string;
 }
 
 export declare class ChoiceView {
   readonly id: string;
+  /** QuBe Sync's role for it, or null when the prompt has none. */
+  readonly role: ChoiceRole | null;
   readonly label: string;
+  /** A choice about one record: its name, button, lines and facts. */
+  readonly title: string | null;
+  readonly action: string | null;
+  readonly lines: string[];
+  readonly facts: FactView[];
   readonly detail: string | null;
   readonly description: string | null;
   readonly index: number;
   readonly actionUrl: string;
+  readonly token: string;
   readonly fields: FieldView[];
   readonly kind: "pick" | "form" | "exit";
   readonly style: "primary" | "secondary" | "ghost" | null;
+  /** Its answer was just refused: its fields are marked invalid. */
+  readonly refused: boolean;
+  readonly cancel: boolean;
   /** cancel. */
   readonly secondary: boolean;
   readonly buttonPiece: "button" | "button_secondary" | "button_ghost";
+  readonly formId: string;
+  readonly labelId: string;
+  /** A rows field among its fields (it needs the behaviour script). */
+  readonly hasRows: boolean;
+  /** A search's submit, hidden until a match is picked. */
+  readonly waitsForPick: boolean;
+  /** It says what it is as a row (title, action, lines or facts). */
+  readonly row: boolean;
+  /** The hidden data[...] inputs its pick posts. */
+  readonly data: Record<string, string>;
+  /** A slot the script fills (a search box's picked match). */
+  readonly slot: boolean;
+  /** A text's parts, split on " · ", each but the last ending in " ·". */
+  detailParts(text?: string | null): string[];
+  arrange(kind: "pick" | "form" | "exit", style: "primary" | "secondary" | "ghost" | null): void;
+}
+
+/** The row a search box under offered records shows its picked match in. */
+export declare class PickedView extends ChoiceView {
+  constructor(search: ChoiceView);
+  readonly search: ChoiceView;
 }
 
 export declare class FieldView {
@@ -1183,6 +1268,7 @@ export declare class FieldView {
   readonly domId: string | null;
   readonly type: "text" | "number" | "boolean" | "select" | "search" | "rows";
   readonly label: string;
+  /** False for a search box under offered records. */
   readonly required: boolean;
   readonly options: OptionView[];
   /** A search's record kind. */
@@ -1194,12 +1280,25 @@ export declare class FieldView {
   readonly rows: RowsView | null;
   readonly context: "choice" | "cell";
   readonly disabled: boolean;
+  /** What it starts with: a column's default, or what a refused answer had. */
+  readonly value: unknown;
+  /** The refusal's id, when it's in a refused answer. */
+  readonly errorId: string | null;
+  /** A search box under offered records. */
+  readonly inline: boolean;
+  /** "Search QuickBooks…" for an inline search box, else null. */
+  readonly placeholder: string | null;
+  /** Its label says "(optional)": not required, not a checkbox or a rows field. */
+  readonly optional: boolean;
+  readonly invalid: boolean;
+  readonly ariaInvalid: Record<string, string>;
   /** "fields/<type>". */
   readonly piece: PieceName;
   readonly cell: boolean;
   readonly labelled: boolean;
   readonly data: Record<string, string>;
   readonly segmented: boolean;
+  markInline(): void;
 }
 
 export declare class RowsView {
@@ -1211,6 +1310,7 @@ export declare class RowsView {
   readonly rows: RowView[];
   /** The column "Set all to:" sets, or null. */
   readonly setAll: FieldView | null;
+  uiText(key: string, vars?: Record<string, unknown>): string;
 }
 
 export declare class RowView {
@@ -1219,6 +1319,8 @@ export declare class RowView {
   readonly detail: string | null;
   readonly values: Record<string, unknown>;
   readonly valuesJson: string;
+  /** Its columns' defaults (one of each enum's values), which start chosen. */
+  readonly defaults: Record<string, unknown>;
   readonly index: number;
   readonly cells: CellView[];
   readonly segmentedCells: CellView[];
@@ -1282,6 +1384,8 @@ export interface RenderOptions {
 }
 
 export interface RenderQuestionOptions extends RenderOptions {
+  /** A refused answer (takeRefusal's): shown in its question, the choice's fields filled and marked invalid. */
+  refusal?: QuestionRefusal | null;
   /** Unused: the question has no inline script now (renderAssets has the script's tag). */
   nonce?: string | null;
 }

@@ -50,13 +50,15 @@ import type {
   QuickbooksRecordRow,
   LinksChecked,
   LinkState,
+  QuestionRefusal,
+  ChoiceRole,
   RunRow,
   SyncStatusName,
   Settings,
   Store,
   WorkflowRunEvent,
 } from "qubesync/kit";
-import { connect, questions, storyboard as storyboardRouter, takeError, webhooks } from "qubesync/express";
+import { connect, questions, storyboard as storyboardRouter, takeError, takeRefusal, webhooks } from "qubesync/express";
 import { connectQuickbooks, disconnectQuickbooks, redeliver, receiveWebhook } from "qubesync/kit";
 import storeTests = require("qubesync/kit/store-tests");
 
@@ -178,6 +180,19 @@ async function companyFile(connection: Connection, invoice: Invoice): Promise<st
 }
 void companyFile;
 
+function questionScreen(run: Run, refusal: QuestionRefusal | null): string {
+  const view = QuestionView.fromRun(run, { refusal });
+  if (!view) return "";
+  const offered: number = view.offeredCount;
+  const joined: string | null = view.joinedForm ? view.joinedForm.formId : null;
+  const roles: (ChoiceRole | null)[] = view.choices.map((c) => c.role);
+  const facts = view.picks.flatMap((c) => c.facts.map((f) => f.label + f.value));
+  const inline: boolean[] = view.searches.flatMap((c) => c.fields.map((f) => f.inline && !f.required));
+  const realtime: boolean = run.realtimeRequired();
+  return [offered, joined, roles.join(), facts.join(), inline.join(), realtime, view.uiText("step", { position: 1, count: 2 }), renderQuestion(run, { refusal })].join("");
+}
+void questionScreen;
+
 // quickbooks-desktop/config.ts
 declare const queue: { add(name: string, data: QubeDelivery): Promise<unknown> };
 type SignedIn = Request & { user?: { accountId: number } };
@@ -233,6 +248,8 @@ app.get("/invoices/:id", async (req, res) => {
   const since: Date | null = await connection.lastSyncedAt("pull_changes");
   void [row.state, queued.done(), queued.webhookUrl(), since];
   const error: string | null = takeError(req, res);
+  const refusal = takeRefusal(req, res);
+  void (refusal && refusal.values);
   const where: string = connection.inQuickbooksSql("invoices", { recordType: "Invoice" }) + connection.sendingSql("invoices", { recordType: "Invoice", operation: "create_invoice", dialect: "mysql" });
   res.send(renderRunStatus(sync, { error }) + renderQuestion(sync) + name + qbId + retry + stuck + reused + where + REDELIVERY_REFUSED[409] + SIGNATURE_HINTS.stale + renderAssets({ stylesheet: true }));
 });

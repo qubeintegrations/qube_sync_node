@@ -543,6 +543,11 @@ class Run {
     return this.state === "failed";
   }
 
+  /** A start QuBe Sync refused because the connection is standard: kept, not ended; retryStart sends it once upgraded. */
+  realtimeRequired() {
+    return this.state === "realtime_required";
+  }
+
   // Cancelled by your app (state "cancelled"), or a chart that ended on its own "cancelled"
   // outcome (the app chose to stop): neither is a success.
   cancelled() {
@@ -558,7 +563,7 @@ class Run {
   // Confirmed, not ended, quiet for QUIET_AFTER_SECONDS, and running or waiting on a question
   // this app never received: its webhook may be lost, so the status offers to send it again.
   looksStuck(now = new Date()) {
-    return this.#quietSince(now.getTime() - Run.QUIET_AFTER_SECONDS * 1000) && (this.state === "running" || this.#questionMissing());
+    return this.#quietSince(now.getTime() - Run.QUIET_AFTER_SECONDS * 1000) && (this.state === "running" || this.state === "cancelling" || this.#questionMissing());
   }
 
   #quietSince(ms) {
@@ -589,8 +594,12 @@ class Run {
       }
       case "failed":
         return say("status.failed");
+      case "realtime_required":
+        return this.errorMessage(messages) || say("status.realtime_required");
       case "awaiting_input":
         return say("status.needs_answer");
+      case "cancelling":
+        return say("status.cancelling");
       default:
         return say("status.running");
     }

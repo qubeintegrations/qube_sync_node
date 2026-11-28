@@ -666,20 +666,52 @@ describe("express: questions", () => {
       const { account, run } = await asking();
       answer(refusal);
       const res = await request(app(), answerForm(run, { choice: "use:1" }, account));
-      assertBackWith(res, kit.t(kit.QUESTION_CHANGED));
+      assertBackWith(res, kit.t(kit.MOVED_ON));
       const after = await reload(run);
       assert.strictEqual(after.question, null);
-      assert.strictEqual(after.state, "awaiting_input"); // a changed question leaves the state alone
+      assert.strictEqual(after.state, "running"); // the run has moved past it, until its next webhook
     }
+  });
+
+  it("reads Cancelling… after a cancel is taken, until the run's next event", async () => {
+    reset();
+    const { account, run } = await asking();
+    await run.update({ question: { ...question, choices: [...question.choices, { id: "cancel", label: "Cancel", role: "cancel", fields: [] }] } });
+    answer(data({}));
+    await request(app(), answerForm(run, { choice: "cancel" }, account));
+    const after = await reload(run);
+    assert.deepStrictEqual([after.state, after.summaryText()], ["cancelling", "Cancelling…"]);
   });
 
   it("keeps the question and says why for a 422, and raises for anything else QuBe Sync answers", async () => {
     reset();
     const { account, run } = await asking();
     answer(apiError(422, { code: "invalid", detail: "count must be whole" }));
-    let res = await request(app(), answerForm(run, { choice: "add", "data[count]": "1.5" }, account));
-    assertBackWith(res, "That answer couldn't be used: count must be whole");
-    assert.notStrictEqual((await reload(run)).question, null);
+    let res = await request(app(), answerForm(run, { choice: "add", "data[name]": "Riverbend", "data[count]": "1.5", "data[taxable]": "true" }, account));
+    assert.strictEqual(res.status, 303);
+    // The refusal goes back to its question with what was typed, for takeRefusal and renderQuestion's refusal option.
+    const cookie = [].concat(res.headers["set-cookie"] || []).find((c) => c.startsWith("qube_refusal="));
+    const refusal = JSON.parse(decodeURIComponent(cookie.split(";")[0].slice("qube_refusal=".length)));
+    assert.deepStrictEqual(refusal, { token: "tok", choice: "add", message: "That answer couldn't be used: count must be whole", values: { name: "Riverbend", count: "1.5", taxable: "true" } });
+    const kept = await reload(run);
+    assert.notStrictEqual(kept.question, null);
+    const html = kit.renderQuestion(kept, { refusal });
+    assert.ok(html.includes(`<p class="qube-error" role="alert" id="qube-error-tok">That answer couldn&#39;t be used: count must be whole</p>`));
+    assert.ok(html.includes(`<input type="number" name="data[count]" value="1.5" id="qube-tok-1-count" step="any" class="qube-input" aria-invalid="true" aria-describedby="qube-error-tok">`));
+    assert.ok(/<input type="checkbox" name="data\[taxable\]"[^>]*checked/.test(html));
+    assert.ok(!/name="data\[rate\]" value=/.test(html));
+    // Another question's refusal is ignored.
+    assert.ok(!kit.renderQuestion(kept, { refusal: { ...refusal, token: "other" } }).includes("aria-invalid"));
+    // takeRefusal reads it back once.
+    const reader = express();
+    reader.get("/", (req, res2) => res2.json(qube.takeRefusal(req, res2)));
+    const read = await request(reader, { method: "GET", path: "/", headers: { cookie: cookie.split(";")[0] } });
+    assert.deepStrictEqual(JSON.parse(read.text), refusal);
+    // Values over 1,000 characters aren't kept.
+    answer(apiError(422, { code: "invalid", detail: "too long" }));
+    res = await request(app(), answerForm(run, { choice: "add", "data[note]": "x".repeat(1001) }, account));
+    const big = [].concat(res.headers["set-cookie"] || []).find((c) => c.startsWith("qube_refusal="));
+    assert.deepStrictEqual(JSON.parse(decodeURIComponent(big.split(";")[0].slice("qube_refusal=".length))).values, {});
     answer(apiError(500, "boom"));
     res = await request(app(), answerForm(run, { choice: "use:1" }, account));
     assert.strictEqual(res.status, 500);

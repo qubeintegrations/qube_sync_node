@@ -57,6 +57,8 @@ SyncStatus.STATUSES = STATUSES;
 
 // The newest word wins: a run going, a stop since the link, the link, a run done, nothing.
 function statusOf(run, link) {
+  // A start refused as realtime_required: failed whatever the link, until it's sent again.
+  if (run && run.realtimeRequired()) return "failed";
   if (run && !run.ended()) return run.state === "awaiting_input" ? "needs_answer" : "sending";
   if (stoppedSinceLink(run, link)) return run.cancelled() ? "cancelled" : "failed";
   if (link) return "in_quickbooks";

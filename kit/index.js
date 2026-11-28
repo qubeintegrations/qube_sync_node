@@ -90,6 +90,7 @@ module.exports = {
   DISCONNECT_NO_ANSWER: onboarding.DISCONNECT_NO_ANSWER,
   // Questions, the start retry and the redelivery
   QUESTION_CHANGED: questions.QUESTION_CHANGED,
+  MOVED_ON: questions.MOVED_ON,
   NOT_STARTING: questions.NOT_STARTING,
   NOT_QUIET: questions.NOT_QUIET,
   REDELIVERY_REFUSED: questions.REDELIVERY_REFUSED,
@@ -113,6 +114,7 @@ module.exports = {
   // The view-models (the pieces' contract) and the pieces
   QuestionView: views.QuestionView,
   ChoiceView: views.ChoiceView,
+  PickedView: views.PickedView,
   FieldView: views.FieldView,
   RowsView: views.RowsView,
   RowView: views.RowView,

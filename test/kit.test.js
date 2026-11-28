@@ -834,13 +834,26 @@ describe("kit: Operation.start", () => {
     assert.strictEqual(run.errorDetail(), "QuBe Sync refused the start (422).");
   });
 
-  it("throws RealtimeRequired, with QuBe Sync's detail, and marks the run failed, when the connection is standard", async () => {
+  it("throws RealtimeRequired, with QuBe Sync's detail, and keeps the run as realtime_required for Try sending again", async () => {
     reset();
     const { connection, invoice } = await unsent();
     const detail = "Workflows run on realtime connections. This connection is standard: upgrade it.";
     answer(apiError(422, { code: "realtime_required", detail }));
     await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.RealtimeRequired && err.message === detail);
-    assert.strictEqual((await kit.Run.latestFor(invoice, "create_invoice")).state, "failed");
+    const run = await kit.Run.latestFor(invoice, "create_invoice");
+    assert.deepStrictEqual([run.state, run.error, run.ended(), run.realtimeRequired()], ["realtime_required", { code: "realtime_required", detail }, false, true]);
+    assert.strictEqual(run.summaryText(), detail);
+    const sync = await connection.syncStatus(invoice, "create_invoice");
+    assert.deepStrictEqual([sync.status, sync.retry], ["failed", true]);
+    const html = kit.renderRunStatus(sync);
+    assert.ok(html.includes(`<form class="qube-retry-start-form" method="post" action="/qube/runs/${run.id}/retry_start">`));
+    assert.ok(html.includes(`<p class="qube-run-summary">${kit.escapeHtml(detail)}</p>`));
+
+    // Upgraded: starting again sends the same reference, and the run goes on.
+    answer(data({ id: "run-q-1", state: "running", links: { self: "r" } }, 201));
+    const again = await CreateInvoice.start(invoice, connection);
+    assert.deepStrictEqual([String(again.id), again.reused, again.state, again.error, again.qubeRunId], [String(run.id), true, "running", null, "run-q-1"]);
+    assert.strictEqual(fake.received[1].headers["idempotency-key"], run.reference);
   });
 
   it("throws RealtimeRequired before writing or sending anything when the connection is known to be standard", async () => {
@@ -985,7 +998,7 @@ describe("kit: retryStart", () => {
     assert.deepStrictEqual([retried.qubeRunId, retried.state, retried.runUrl], ["run-q-1", "running", "r"]);
   });
 
-  it("throws RealtimeRequired and marks the run failed when the resent start is refused for a standard connection", async () => {
+  it("throws RealtimeRequired and keeps the run realtime_required when the resent start is refused for a standard connection", async () => {
     reset();
     const { connection, invoice } = await unsent();
     answer(apiError(500, "boom"));
@@ -993,7 +1006,21 @@ describe("kit: retryStart", () => {
     const run = await kit.Run.latestFor(invoice, "create_invoice");
     answer(apiError(422, { code: "realtime_required" }));
     await assert.rejects(run.retryStart(), (err) => err instanceof kit.RealtimeRequired && /this one is standard/.test(err.message));
-    assert.strictEqual((await kit.Run.latestFor(invoice, "create_invoice")).state, "failed");
+    const kept = await kit.Run.latestFor(invoice, "create_invoice");
+    assert.strictEqual(kept.state, "realtime_required");
+    // Sent again once upgraded: starting, its error gone.
+    answer(data({ id: "run-q-2", state: "running" }, 201));
+    const retried = await kept.retryStart();
+    assert.deepStrictEqual([retried.state, retried.error, retried.qubeRunId], ["running", null, "run-q-2"]);
+  });
+
+  it("won't send a realtime_required run again while the connection is known to be standard", async () => {
+    reset();
+    const { connection, run } = await fixtures();
+    await run.update({ state: "realtime_required", error: { code: "realtime_required", detail: "x" } });
+    await connection.update({ connectionType: "standard" });
+    await assert.rejects((await reload(run)).retryStart(), kit.RealtimeRequired);
+    assert.strictEqual(fake.received.length, 0);
   });
 
   it("returns a run already answered as it is, and refuses one that failed", async () => {
@@ -1002,7 +1029,7 @@ describe("kit: retryStart", () => {
     await run.update({ qubeRunId: "run-q-1" });
     assert.strictEqual(await run.retryStart(), run);
     await run.update({ qubeRunId: null, state: "failed" });
-    await assert.rejects(run.retryStart(), /is failed: only a start that got no answer is sent again/);
+    await assert.rejects(run.retryStart(), /is failed: only a start that got no answer, or one refused as realtime_required, is sent again/);
     assert.strictEqual(fake.received.length, 0);
     kit.configure({ operations: { sync_customer: SyncCustomer } });
     await assert.rejects(run.retryStart(), kit.UnknownOperation);
@@ -1287,7 +1314,9 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     const action = `/app/qube/questions/runs/${run.id}`;
     assert.ok(!html.includes("<b>"));
     assert.ok(!html.includes("<script"));
-    assert.ok(html.includes(`<section class="qube-question" data-qube-question="tok">`));
+    assert.ok(html.includes(`<section class="qube-question" data-qube-question="tok" data-qube-button-class="" data-qube-button-secondary-class="">`));
+    assert.ok(html.includes(`<label for="qube-tok-1-why" class="qube-label">why <span class="qube-optional">(optional)</span></label>`));
+    assert.ok(html.includes(`<label for="qube-tok-1-b" class="qube-label">b</label>`)); // a checkbox never says optional
     assert.ok(html.includes("Which &lt;b&gt;&quot;customer&quot;&lt;/b&gt;?"));
     assert.ok(html.includes(`<th scope="row">Name &amp; co</th><td>&lt;script&gt;x&lt;/script&gt;</td>`));
     assert.strictEqual(html.split(`method="post" action="${action}"`).length - 1, 2);
@@ -1309,7 +1338,7 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     const choices = [{ id: "go", label: "Go", fields: [{ name: "kind", type: "string", required: true, enum: [{ value: "a", label: "A <1>" }, { value: "b" }] }] }];
     await run.update({ question: { token: "tok", message: "Which?", choices } });
     const html = kit.renderQuestion(run);
-    const select = `<select name="data[kind]" id="qube-tok-0-kind" required class="qube-select"><option value=""></option><option value="a">A &lt;1&gt;</option><option value="b">b</option></select>`;
+    const select = `<select name="data[kind]" id="qube-tok-0-kind" required class="qube-select"><option value="">Choose…</option><option value="a">A &lt;1&gt;</option><option value="b">b</option></select>`;
     assert.ok(html.includes(select));
     assert.ok(!html.includes("<script"));
   });
@@ -1355,7 +1384,11 @@ describe("kit: renderQuestion and renderRunStatus", () => {
       const html = kit.renderQuestion(run);
       const search = `/qube/questions/runs/${run.id}/search`;
       assert.ok(!html.includes("<table class=\"qube-rows"));
-      assert.ok(html.includes(`data-qube-rows data-qube-text-use-for-all="Use for all %{count}"`));
+      assert.ok(html.includes(`data-qube-rows data-qube-needs-script hidden data-qube-text-use-for-all-one="Use for the other record too" data-qube-text-use-for-all-other="Use for the other %{count} records too"`));
+      assert.ok(html.includes(`data-qube-text-step="%{position} of %{count}" data-qube-text-back="Back" data-qube-text-next="Next"`));
+      assert.ok(html.includes(`<noscript><p class="qube-error">Answering this needs JavaScript.`));
+      // The submit waits for the script, as the rows field does.
+      assert.ok(/<button type="submit" class="qube-choice-button" data-qube-button="primary" data-qube-needs-script hidden>/.test(html));
       const rowKeys = [...html.matchAll(/role="listitem" aria-labelledby="[^"]+" data-qube-row="([^"]+)"/g)].map((m) => m[1]);
       assert.deepStrictEqual(rowKeys, ["customer_ref", "invoice_line_add.0.item_ref", "invoice_line_add.1.item_ref"]);
       assert.ok(html.includes(`<span class="qube-row-label">Lone Star Supply</span><span class="qube-row-detail">Customer</span>`));
@@ -1448,7 +1481,8 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     reset();
     const { run } = await fixtures();
     assert.strictEqual(kit.renderRunStatus(null, { error: "<b>no</b>" }), `<p class="qube-error" role="alert">&lt;b&gt;no&lt;/b&gt;</p>`);
-    assert.ok(kit.renderRunStatus(run, { error: "Changed" }).startsWith(`<p class="qube-error" role="alert">Changed</p>\n<div class="qube-run-status`));
+    // Under the summary, inside the status.
+    assert.ok(/^<div class="qube-run-status[^>]*>\n<p class="qube-run-summary">[^<]*<\/p>\n<p class="qube-error" role="alert">Changed<\/p>/.test(kit.renderRunStatus(run, { error: "Changed" })));
     assert.strictEqual(kit.renderQuestion(run, { error: "Changed" }), `<p class="qube-error" role="alert">Changed</p>`);
     assert.strictEqual(kit.renderRunStatus(run, { error: null }).includes("qube-error"), false);
   });

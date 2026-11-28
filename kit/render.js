@@ -18,9 +18,9 @@ const ASSET_ROUTES = Object.freeze({ script: "/qube/assets/question.js", stylesh
 
 function renderQuestion(runOrStatus, options) {
   const opts = options || {};
-  const { render } = renderer(opts);
+  const { render, ctx } = renderer(opts);
   const run = runOf(runOrStatus);
-  const question = QuestionView.fromRun(run, { urls: routes(opts.mount), error: opts.error || null });
+  const question = QuestionView.fromRun(run, { urls: routes(opts.mount), error: opts.error || null, refusal: opts.refusal || null, messages: ctx.messages });
   return question ? render("question", question) : render("error", opts.error || null);
 }
 

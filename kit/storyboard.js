@@ -74,11 +74,24 @@ function findScreen(key) {
   return screens().find((screen) => screen.key === String(key)) || null;
 }
 
-/** The sample's matches for a search: at most 20 whose label holds q. */
-function matches(screen, field, q) {
+/** The sample's matches for a search: at most 20 whose label holds q; in a rows field, only the row's kind's. */
+function matches(screen, field, q, row = null) {
   const list = screen && screen.kind === "question" ? (screen.sample.search || {})[String(field)] || [] : [];
   const query = String(q || "").trim().toLowerCase();
-  return list.filter((m) => String(m.label || "").toLowerCase().includes(query)).slice(0, 20);
+  const kind = row ? rowKind(screen.sample, String(field), String(row)) : null;
+  return list
+    .filter((m) => kind === null || m.kind === undefined || m.kind === null || m.kind === kind)
+    .filter((m) => String(m.label || "").toLowerCase().includes(query))
+    .slice(0, 20);
+}
+
+// The kind of record a rows field's column takes in that row (its "kinds"), or null.
+function rowKind(sample, field, row) {
+  const [name, column] = field.split(/\.(.*)/s);
+  if (!column) return null;
+  const rowsField = ((sample.prompt || {}).choices || []).flatMap((c) => c.fields || []).find((f) => f.name === name && f.type === "rows");
+  const found = rowsField && (rowsField.rows || []).find((r) => r.key === row);
+  return (found && (found.kinds || {})[column]) || null;
 }
 
 // Every form posts to the storyboard's no-op answer.
@@ -91,8 +104,10 @@ function runStatusView(screen, answer, { messages } = {}) {
   return RunStatusView.fromSync(syncStatus(screen.sample, now), { urls: urlsTo(answer), now, messages });
 }
 
-function questionView(screen, answer, search) {
-  return new QuestionView(screen.sample.prompt, { actionUrl: answer, searchUrl: search, error: screen.sample.error || null });
+function questionView(screen, answer, search, { messages } = {}) {
+  const { prompt, refused, error } = screen.sample;
+  const refusal = refused ? { ...refused, token: prompt.token, message: error } : null;
+  return new QuestionView(prompt, { actionUrl: answer, searchUrl: search, error: refusal ? null : error || null, refusal, messages });
 }
 
 /**
@@ -122,7 +137,6 @@ function renderStoryboard({ mount = "", list = screens(), notice = null, csrfTok
     `</fieldset>`,
     `</header>`,
   ];
-  if (notice) html.push(`<p class="qube-storyboard-notice" role="status">${e(notice)}</p>`);
   html.push(`<div class="qube-storyboard-body">`, `<nav class="qube-storyboard-nav" aria-label="Screens">`);
   const groups = [];
   for (const screen of screens()) {
@@ -157,7 +171,9 @@ function renderStoryboard({ mount = "", list = screens(), notice = null, csrfTok
     } else if (screen.kind === "error") {
       html.push(render("error", ctx.t(screen.sample.messageKey)));
     } else {
-      html.push(render("question", questionView(screen, answer, `${base}/${screen.key}/search`)));
+      html.push(render("question", questionView(screen, answer, `${base}/${screen.key}/search`, { messages: ctx.messages })));
+      // Under the question, where the answer was given, so it's seen.
+      if (single && notice) html.push(`<p class="qube-storyboard-notice" role="status">${e(notice)}</p>`);
     }
     html.push(`</div>`);
     if (screen.pieces.length) {
@@ -208,8 +224,12 @@ function questionPieces(sample) {
   if (Array.isArray(prompt.details) && prompt.details.length) list.push("details");
   const view = new QuestionView(prompt, { actionUrl: "", searchUrl: "" });
   if (view.picks.length) list.push("picks", "pick");
-  if (view.forms.length || view.exits.length) list.push("choice");
-  if (view.exits.length) list.push("footer");
+  if (view.searches.length) list.push("inline_search");
+  if (view.disclosed.length) list.push("disclosure");
+  if ([...view.forms, ...view.exits, ...view.alongside, ...view.disclosed].length) list.push("choice");
+  if (view.choices.length) list.push("submit");
+  if (view.joinedForm && view.exits.length) list.push("exit_button");
+  if (!view.joinedForm && view.exits.length) list.push("footer");
   if (sample.error) list.push("error");
   const fields = (prompt.choices || []).flatMap((choice) => choice.fields || []);
   for (const field of fields) {
