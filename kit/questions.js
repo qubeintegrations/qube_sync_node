@@ -227,10 +227,11 @@ function answerData(choice, form) {
 // A rows field's answer: each row's filled columns, by row key. QuBe Sync drops a column the
 // row's other answers say doesn't apply, and names any required one left out.
 function rowsData(field, form, nestedField) {
-  const nested = isObject(nestedField) ? nestedField : {};
+  // An array too: express.urlencoded({ extended: true }) makes one for row keys 0, 1, 2...
+  const nested = isObject(nestedField) || Array.isArray(nestedField) ? nestedField : {};
   const rows = {};
   for (const row of field.rows || []) {
-    const given = isObject(nested[row.key]) ? nested[row.key] : {};
+    const given = Object.prototype.hasOwnProperty.call(nested, row.key) && isObject(nested[row.key]) ? nested[row.key] : {};
     const asked = row.columns || [];
     const values = {};
     for (const column of field.columns || []) {

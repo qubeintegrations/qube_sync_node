@@ -78,7 +78,7 @@ class ConnectionEvents {
     // Outside the lock, the connection is read through the store again.
     this.connection = new Connection({ ...applied }, base);
     // Connected with links from an earlier company file: check them (again, after a retry).
-    if (this.connection.connected() && (await this.connection.staleLinks()).length > 0) await linkCheck().start(this.connection);
+    if (this.connection.connected() && (await this.connection.hasStaleLinks())) await linkCheck().start(this.connection);
   }
 
   // What your app does with each: until you fill them in, each logs.

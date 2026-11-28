@@ -46,10 +46,8 @@ async function connectQuickbooks({ request, name, another = false, simulated = f
   if (!CONNECT_TYPES.includes(wanted)) return { status: 422 };
 
   if (!another) {
-    // Newest first, as the store lists them. A row from before 0.4 has no type: the setting's.
-    const waiting = (await Connection.ownedBy(account)).find(
-      (connection) => NEVER_CONNECTED.includes(connection.status) && (connection.connectionType || settings().connectionType) === wanted
-    );
+    // Newest first, as the store lists them.
+    const waiting = (await Connection.ownedBy(account)).find((connection) => NEVER_CONNECTED.includes(connection.status) && connection.connectionType === wanted);
     if (waiting) return sendToSetup(waiting);
   }
 
@@ -107,7 +105,8 @@ async function disconnectQuickbooks({ request, id } = {}) {
 
   const connection = await Connection.get(String(id));
   if (!connection || !isOwnedBy(connection, account)) return { status: 404 };
-  if (await connection.store.hasWorkGoing(connection.id, { endedStates: Run.ENDED_STATES })) return { status: 303, error: t(RUNS_GOING) };
+  // A start refused as realtime_required isn't syncing: it waits for an upgrade that may never come.
+  if (await connection.store.hasWorkGoing(connection.id, { endedStates: [...Run.ENDED_STATES, "realtime_required"] })) return { status: 303, error: t(RUNS_GOING) };
 
   try {
     await deleteOnQube(connection);

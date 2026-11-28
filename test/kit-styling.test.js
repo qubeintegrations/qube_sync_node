@@ -598,6 +598,10 @@ describe("express: the storyboard and the assets", () => {
     const app = storyboardApp();
     const found = await request(app, { path: "/app/qube/storyboard/rows/search?field=records.income_account&q=sales&row=customer_ref", headers: signedIn });
     assert.deepStrictEqual(JSON.parse(found.text).map((m) => m.label), ["Sales", "Sales:Signs"]);
+    // A column whose kind differs by row: only that row's kind (QuBe Sync's search scopes by row).
+    const search = async (row) => JSON.parse((await request(app, { path: `/app/qube/storyboard/rows/search?field=records.list_id&q=&row=${encodeURIComponent(row)}`, headers: signedIn })).text).map((m) => m.label);
+    assert.deepStrictEqual(await search("customer_ref"), ["Riverbend Electric", "Riverbend Supply Co.", "Lone Star Supply"]);
+    assert.deepStrictEqual(await search("invoice_line_add.0.item_ref"), ["Vinyl Banner 3x6", "Hardware Kit"]);
     const body = "choice=rename&data%5Bname%5D=x";
     const posted = await request(app, { method: "POST", path: "/app/qube/storyboard/name_clash/answer", body, headers: { ...signedIn, "content-type": "application/x-www-form-urlencoded" } });
     assert.deepStrictEqual([posted.status, posted.headers.location], [303, "/app/qube/storyboard/name_clash?sent=none"]);

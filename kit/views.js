@@ -345,7 +345,9 @@ class FieldView {
     const inputName = `data[${name}]`;
     const type = FieldView.typeOf(field);
     const rows = type === "rows" ? new RowsView(field, { inputName, searchUrl: question.searchUrl, question }) : null;
-    const kept = refused && type !== "rows" ? (question.refusedValues || {})[name] : undefined;
+    const values = question.refusedValues || {};
+    // Own properties only: a field named "constructor" never fills from the prototype.
+    const kept = refused && type !== "rows" && Object.prototype.hasOwnProperty.call(values, name) && typeof values[name] === "string" ? values[name] : undefined;
     return new FieldView({
       name,
       inputName,

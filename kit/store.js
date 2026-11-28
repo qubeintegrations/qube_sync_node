@@ -30,6 +30,8 @@ const STORE_METHODS = Object.freeze([
   "updateQuickbooksRecord",
   "deleteQuickbooksRecord",
   "updateQuickbooksRecords",
+  "countQuickbooksRecords",
+  "quickbooksRecordKinds",
   "deleteConnection",
   "hasWorkGoing",
   "getSyncMark",

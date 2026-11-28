@@ -181,7 +181,8 @@ class MemoryStore {
     const before = key === null ? null : this.#table(name).get(key);
     if (!before) return null;
     const { id: _id, createdAt: _createdAt, ...rest } = changes || {};
-    const kept = { ...before, ...stored({ ...rest, updatedAt: new Date() }) };
+    // The updatedAt it's given (a touch), else now.
+    const kept = { ...before, ...stored({ ...rest, updatedAt: rest.updatedAt instanceof Date ? rest.updatedAt : new Date() }) };
     this.#check(name, kept);
     this.#put(name, kept);
     return loaded(kept);
@@ -233,7 +234,7 @@ class MemoryStore {
 
   async createConnection(fields) {
     const { ownerType, ownerId, qubeId = null, name = null, status = "pending", stallReason = null, revision = null } = fields;
-    const { connectionType = null, companyFileChangedAt = null, companyFileRevision = null } = fields;
+    const { connectionType = "realtime", companyFileChangedAt = null, companyFileRevision = null } = fields;
     return this.#insert("connections", {
       ownerType: text(ownerType),
       ownerId: text(ownerId),
@@ -334,10 +335,19 @@ class MemoryStore {
   }
 
   #matching(where) {
-    const keys = ["connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
+    const keys = ["id", "connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
     return [...this.#table("quickbooksRecords").values()].filter(
       (row) => keys.every((key) => same(row[key], where[key])) && (where.state === undefined || inLinkState(loaded(row), where.state))
     );
+  }
+
+  async countQuickbooksRecords(where) {
+    return this.#matching(where).length;
+  }
+
+  // The distinct kinds of the rows where matches, sorted.
+  async quickbooksRecordKinds(where) {
+    return [...new Set(this.#matching(where).map((row) => row.kind))].sort();
   }
 
   // Writes changes to every row where matches (as findQuickbooksRecords takes it): how many.

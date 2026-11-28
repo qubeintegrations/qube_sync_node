@@ -89,6 +89,7 @@ function storeTests(makeStore, options) {
       assert.strictEqual(made.status, "pending");
       assert.strictEqual(made.qubeId, null);
       assert.strictEqual(made.revision, null);
+      assert.strictEqual(made.connectionType, "realtime"); // the column's default, as qube_rails'
       assert.ok(made.createdAt instanceof Date && made.updatedAt instanceof Date);
       const found = await store.getConnection(String(made.id));
       assert.strictEqual(String(found.id), String(made.id));
@@ -452,6 +453,25 @@ function storeTests(makeStore, options) {
       assert.strictEqual((await store.findQuickbooksRecords({ connectionId: connection.id })).length, 2);
     });
 
+    it("counts the rows where matches, lists their kinds, and finds one by id", async () => {
+      const store = await makeStore();
+      const connection = await withConnection(store);
+      const other = await withConnection(store, { ownerId: "2" });
+      const first = await record(store, connection, { recordType: "Customer", recordId: "1" });
+      await record(store, connection, { kind: "invoice", list: "invoice", qbId: "1A-1", recordType: "Invoice", recordId: "1" });
+      await record(store, connection, { kind: "invoice", list: "invoice", qbId: "1B-1", recordType: "Invoice", recordId: "2" });
+      await record(store, other, { kind: "account", list: "account" });
+      await store.updateQuickbooksRecords({ connectionId: connection.id, kind: "invoice" }, { staleSince: new Date() });
+      assert.strictEqual(await store.countQuickbooksRecords({ connectionId: connection.id }), 3);
+      assert.strictEqual(await store.countQuickbooksRecords({ connectionId: connection.id, state: "stale" }), 2);
+      assert.deepStrictEqual([...(await store.quickbooksRecordKinds({ connectionId: connection.id }))].sort(), ["customer", "invoice"]);
+      assert.deepStrictEqual([...(await store.quickbooksRecordKinds({ connectionId: connection.id, state: "stale" }))], ["invoice"]);
+      assert.deepStrictEqual([...(await store.quickbooksRecordKinds({ connectionId: other.id, state: "stale" }))], []);
+      const [byId] = await store.findQuickbooksRecords({ connectionId: connection.id, id: String(first.id) }, { limit: 1 });
+      assert.strictEqual(String(byId.id), String(first.id));
+      assert.deepStrictEqual(await store.findQuickbooksRecords({ connectionId: other.id, id: String(first.id) }), []);
+    });
+
     it("updates rows at once inside a transaction, rolled back with it", async () => {
       const store = await makeStore();
       const connection = await withConnection(store);
@@ -468,6 +488,20 @@ function storeTests(makeStore, options) {
   });
 
   describe("store: plain requests", () => {
+    // LinkCheck backs off from a request's updatedAt: an update writes the updatedAt it's given
+    // (LinkCheck's touch), and now when it's given none.
+    it("writes the updatedAt an update gives, and now when it gives none", async () => {
+      const store = await makeStore();
+      const connection = await withConnection(store);
+      const made = await withRequest(store, connection);
+      const later = new Date(Date.now() + 3600 * 1000);
+      assert.strictEqual((await store.updateRequest(made.id, { updatedAt: later })).updatedAt.getTime(), later.getTime());
+      assert.strictEqual((await store.getRequest(made.id)).updatedAt.getTime(), later.getTime());
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const bumped = await store.updateRequest(made.id, { state: "retryable" });
+      assert.ok(bumped.updatedAt.getTime() > made.updatedAt.getTime() && bumped.updatedAt.getTime() < later.getTime());
+    });
+
     it("creates a row with its defaults, and keeps params and error as they were written", async () => {
       const store = await makeStore();
       const connection = await withConnection(store);

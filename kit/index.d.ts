@@ -100,8 +100,8 @@ export interface ConnectionRow {
   /** not_checking_in or quickbooks_unavailable, while stalled */
   stallReason: string | null;
   revision: number | null;
-  /** realtime, standard or simulated (null on a row from before 0.4) */
-  connectionType: string | null;
+  /** realtime (the default), standard or simulated */
+  connectionType: string;
   /** When the customer last switched it to another company file (connection.company_file_changed). */
   companyFileChangedAt: Date | null;
   /** That event's revision. */
@@ -268,6 +268,8 @@ export interface QuickbooksRecordWhere {
   qbId?: string;
   recordType?: string | null;
   recordId?: string | null;
+  /** One row, by its id. */
+  id?: RowId;
   /** Only links in this state: current is staleSince, missingSince and reviewSince all null; the others, that one set. */
   state?: LinkState;
 }
@@ -318,6 +320,10 @@ export interface Store {
   createQuickbooksRecord(fields: NewQuickbooksRecord): Promise<QuickbooksRecordRow>;
   updateQuickbooksRecord(id: RowId, changes: Partial<QuickbooksRecordRow>): Promise<QuickbooksRecordRow | null>;
   deleteQuickbooksRecord(id: RowId): Promise<void>;
+  /** How many rows where matches. */
+  countQuickbooksRecords(where: QuickbooksRecordWhere): Promise<number>;
+  /** The distinct kinds of the rows where matches. */
+  quickbooksRecordKinds(where: QuickbooksRecordWhere): Promise<readonly string[]>;
   /** Writes changes to every row matching where (a company file change marks a connection's links stale); resolves to how many. */
   updateQuickbooksRecords(where: QuickbooksRecordWhere, changes: Partial<QuickbooksRecordRow>): Promise<number>;
 
@@ -583,7 +589,7 @@ export declare class Connection implements ConnectionRow {
   status: string;
   stallReason: string | null;
   revision: number | null;
-  connectionType: string | null;
+  connectionType: string;
   companyFileChangedAt: Date | null;
   companyFileRevision: number | null;
   createdAt: Date;
@@ -601,14 +607,18 @@ export declare class Connection implements ConnectionRow {
   standard(): boolean;
   /** Whether to offer "Use a different company file": set up, and not simulated. */
   companyFileSwitchable(): boolean;
-  /** Reads its type from QuBe Sync (after an upgrade) and saves it. */
+  /** Reads its type from QuBe Sync (after an upgrade) and saves it; NotConnected for a row with no qubeId. */
   refreshType(): Promise<string | null>;
   /** Its links still to be checked against the company file it opens now. */
-  staleLinks(where?: Partial<QuickbooksRecordWhere>): Promise<QuickbooksRecordRow[]>;
+  staleLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
+  hasStaleLinks(where?: Partial<QuickbooksRecordWhere>): Promise<boolean>;
+  countStaleLinks(where?: Partial<QuickbooksRecordWhere>): Promise<number>;
+  /** The kinds its stale links have, sorted. */
+  staleKinds(): Promise<string[]>;
   /** Its links the company file it opens now doesn't have: unused. */
-  missingLinks(where?: Partial<QuickbooksRecordWhere>): Promise<QuickbooksRecordRow[]>;
+  missingLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
   /** Its links the new company file has under another name: unused until confirmLink or rejectLink. */
-  reviewLinks(where?: Partial<QuickbooksRecordWhere>): Promise<QuickbooksRecordRow[]>;
+  reviewLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
   /** Whether record's link here waits for its check (nothing is sent for it meanwhile). */
   checkingLink(record: QubeRecord): Promise<boolean>;
   /** Whether record's link here waits for your review. */
@@ -1004,6 +1014,8 @@ export interface Redirect {
 export interface BackToPage {
   status: 303;
   error?: string;
+  /** A refused answer (answerQuestion's 422), for renderQuestion's refusal option. */
+  refusal?: QuestionRefusal;
 }
 
 /**
@@ -1112,6 +1124,12 @@ export interface PieceContext {
   rows?: RowsView;
   /** field: the control's HTML. */
   control?: string;
+  /** choice: the exits whose buttons join its button row. */
+  exits?: ChoiceView[];
+  /** choice: the hidden form alone, for a button elsewhere to submit. */
+  detached?: boolean;
+  /** error: its id (a refusal's, which refused fields point at). */
+  id?: string | null;
   [local: string]: unknown;
 }
 

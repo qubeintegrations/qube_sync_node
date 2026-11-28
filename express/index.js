@@ -175,9 +175,10 @@ function connect(options) {
 function send(req, res, { status, location, error, message, refusal }) {
   if (location) return res.redirect(status, location);
   if (status === 303) {
-    // A refused answer goes back to its question with what was typed; its message is the refusal's.
+    // A refused answer's message is kept as any error is (takeError shows it), and the refusal
+    // beside it with what was typed (takeRefusal).
+    if (error) keepError(req, res, error);
     if (refusal) keepRefusal(req, res, refusal);
-    else if (error) keepError(req, res, error);
     return res.redirect(303, back(req));
   }
   if (message) return res.status(status).type("text/plain").send(message);
@@ -205,6 +206,13 @@ function keepError(req, res, error) {
  * so pass it to one of renderRunStatus or renderQuestion (their error option).
  */
 function takeError(req, res) {
+  const text = keptError(req, res);
+  // The question shows it, through the refusal takeRefusal took.
+  if (text !== null && text === req.qubeRefusalMessage) return null;
+  return text;
+}
+
+function keptError(req, res) {
   if (typeof req.flash === "function") {
     const [first] = req.flash(ERROR_KEY) || [];
     if (first) return first;
@@ -222,23 +230,30 @@ function takeError(req, res) {
 
 const REFUSAL_COOKIE = "qube_refusal";
 const REFUSAL_KEY = "qubeRefusal";
+// A cookie is 4 KB at most, its name included: past this, what was typed is dropped.
+const MAX_REFUSAL_COOKIE_BYTES = 3800;
 
 // The same places as an error, as JSON: { token, choice, message, values }.
 function keepRefusal(req, res, refusal) {
-  const text = JSON.stringify({ ...refusal, message: String(refusal.message || "").slice(0, MAX_ERROR_LENGTH) });
-  if (typeof req.flash === "function") return req.flash(REFUSAL_KEY, text);
+  const kept = { token: String(refusal.token), choice: String(refusal.choice), message: String(refusal.message || "").slice(0, MAX_ERROR_LENGTH), values: refusal.values || {} };
+  if (typeof req.flash === "function") return req.flash(REFUSAL_KEY, JSON.stringify(kept));
   if (hasSession(req)) {
-    req.session[REFUSAL_KEY] = text;
+    req.session[REFUSAL_KEY] = JSON.stringify(kept);
     return undefined;
   }
+  let text = JSON.stringify(kept);
+  if (Buffer.byteLength(encodeURIComponent(text)) > MAX_REFUSAL_COOKIE_BYTES) text = JSON.stringify({ ...kept, values: {} });
+  // Still too big (a long message in a non-Latin script): the error cookie carries the message alone.
+  if (Buffer.byteLength(encodeURIComponent(text)) > MAX_REFUSAL_COOKIE_BYTES) return undefined;
   res.cookie(REFUSAL_COOKIE, text, { path: "/", httpOnly: true, sameSite: "lax", maxAge: 60 * 1000, secure: req.secure });
   return undefined;
 }
 
 /**
  * A refused answer the question route sent the user back with ({ token, choice, message, values }),
- * or null; taken once, so pass it to renderQuestion's refusal option. The question shows its
- * message, marks the choice's fields invalid and fills them with what was typed.
+ * or null; taken once. Pass it to renderQuestion's refusal option: the question shows its message,
+ * marks the choice's fields invalid and fills them with what was typed. Call it before takeError,
+ * which then leaves out the refusal's own message, so the page shows it once, in the question.
  */
 function takeRefusal(req, res) {
   let text = null;
@@ -251,13 +266,27 @@ function takeRefusal(req, res) {
     text = cookieValue(req, REFUSAL_COOKIE);
     if (text !== null) res.clearCookie(REFUSAL_COOKIE, { path: "/" });
   }
-  if (!text) return null;
+  const refusal = refusalOf(text);
+  if (refusal) req.qubeRefusalMessage = refusal.message;
+  return refusal;
+}
+
+// A kept refusal's shape, checked: anything else (an old or altered cookie) is nothing.
+function refusalOf(text) {
+  if (typeof text !== "string" || text === "") return null;
+  let parsed;
   try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    parsed = JSON.parse(text);
   } catch (_ignored) {
     return null;
   }
+  if (!isPlainObject(parsed) || typeof parsed.token !== "string" || typeof parsed.choice !== "string" || typeof parsed.message !== "string") return null;
+  if (!isPlainObject(parsed.values) || !Object.values(parsed.values).every((v) => typeof v === "string")) return null;
+  return { token: parsed.token, choice: parsed.choice, message: parsed.message, values: { ...parsed.values } };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 }
 
 // express-session's, or any session middleware's object.

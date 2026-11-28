@@ -357,6 +357,33 @@ describe("kit: LinkCheck holds what's sent", () => {
     assert.deepStrictEqual([all[1].state, all[1].params], ["queued", { txn_id: ["1A-1760999990"] }]);
   });
 
+  it("still holds the record when the check can't be queued again, and sends that queue again later", async () => {
+    const { connection, invoice } = await checking();
+    await refuseCheck((await checks("invoice"))[0]);
+    support.capture();
+    answer({ destroy: true });
+    const step = kit.LinkCheck.RETRY_AFTER_MS + 1000;
+    const tried = () => queued(INVOICES).length;
+    const wait = async (ms) => withClock(ms, () => assert.rejects((async () => (await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"))(), kit.LinkBeingChecked));
+
+    await wait(step);
+    assert.match(loggedText(), /couldn't queue its invoice link check again/);
+    const last = (await checks("invoice")).pop();
+    assert.deepStrictEqual([last.qubeId, last.state], [null, "queued"]);
+    const first = tried();
+    await wait(2 * step); // that queue, sent again
+    const second = tried();
+    assert.ok(second > first);
+    await wait(2 * step + 1000); // too soon after that try
+    assert.strictEqual(tried(), second);
+
+    answerQueues();
+    await wait(3 * step);
+    const all = await checks("invoice");
+    assert.strictEqual(all.length, 2);
+    assert.strictEqual(all[1].qubeId, "check-q-1");
+  });
+
   it("keeps the answer when the next batch can't be queued, and a held record queues it later", async () => {
     const batch = kit.LinkCheck.BATCH;
     kit.LinkCheck.BATCH = 1;

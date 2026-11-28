@@ -25,8 +25,13 @@
 -- with missing_since wasn't there, and one with review_since was, under another name (review_name).
 -- None of those is used. A headline is the run's last event's sentence for a person.
 --
--- Upgrading from qubesync 0.3, before 0.4 serves traffic (every link read filters on these):
---   ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20);
+-- Upgrading from qubesync 0.3, before 0.4 serves traffic (every link read filters on these).
+-- Existing connections get connection_type 'realtime' (onboarding's default before), as qube_rails'
+-- migration gives them; a standard one is corrected by its next event or connection.refreshType().
+-- MySQL: datetime(6) for timestamp, varchar(255) where no length is given, and NULL said
+-- explicitly on the timestamp columns (ADD COLUMN stale_since datetime(6) NULL), since
+-- explicit_defaults_for_timestamp off would make them NOT NULL.
+--   ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20) NOT NULL DEFAULT 'realtime';
 --   ALTER TABLE qube_connections ADD COLUMN company_file_changed_at timestamp;
 --   ALTER TABLE qube_connections ADD COLUMN company_file_revision integer;
 --   ALTER TABLE qube_runs ADD COLUMN headline text;
@@ -49,7 +54,7 @@ CREATE TABLE qube_connections (
   status varchar NOT NULL DEFAULT 'pending',
   stall_reason varchar,
   revision integer,
-  connection_type varchar(20),
+  connection_type varchar(20) NOT NULL DEFAULT 'realtime',
   company_file_changed_at timestamp,
   company_file_revision integer,
   created_at timestamp NOT NULL,

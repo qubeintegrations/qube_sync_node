@@ -21,7 +21,8 @@ async function asking(prompt, options = {}) {
   const connection = await makeConnection(account);
   const invoice = tables.Invoice.add({ accountId: account.id, number: "1001" });
   const run = await makeRun(invoice, connection, { state: "awaiting_input" });
-  await run.update({ question: prompt, links: { decisions: "d", search: `${support.fake.base}/api/v2/connections/c/workflow-runs/r/search?prompt_token=tok` } });
+  const api = `${support.fake.base}/api/v2/connections/c/workflow-runs/r`;
+  await run.update({ question: prompt, links: { decisions: `${api}/decisions?prompt_token=tok`, search: `${api}/search?prompt_token=tok` } });
   return { run, html: kit.renderQuestion(run, options) };
 }
 
@@ -78,6 +79,24 @@ describe("kit: offered records, a decline and a search, at once", () => {
     assert.ok(/data-qube-button="secondary"[^>]*>Use this one<\/button>/.test(slot));
   });
 
+  it("answers with the match the row holds, as the search's choice", async () => {
+    const { run } = await asking(sample("near_match"));
+    support.answer(support.data({}));
+    const result = await kit.answerQuestion({ runId: run.id, form: { choice: "use", "data[list_id]": "80000002" }, request: { account: tables.Account.find(1) } });
+    assert.deepStrictEqual(result, { status: 303 });
+    const [sent] = support.fake.received;
+    assert.deepStrictEqual([sent.method, sent.path, sent.body], ["POST", "/api/v2/connections/c/workflow-runs/r/decisions", { choice: "use", data: { list_id: "80000002" } }]);
+  });
+
+  it("without the script, shows the offered records, the decline and cancel as forms that post", async () => {
+    const { html } = await asking(sample("near_match"));
+    const visible = [...html.matchAll(/<form([^>]*)>/g)].map((m) => m[1]).filter((at) => !/ hidden/.test(at));
+    const ids = (list) => list.map((at) => at.match(/data-qube-choice="([^"]+)"/)[1]);
+    assert.deepStrictEqual(ids(visible.filter((at) => at.includes("qube-pick-form"))), ["use:1", "none"]);
+    const footer = footerOf(html);
+    assert.deepStrictEqual([...footer.matchAll(/<form([^>]*)>/g)].map((m) => [m[1].match(/data-qube-choice="([^"]+)"/)[1], m[1].match(/method="(\w+)"/)[1], / hidden/.test(m[1])]), [["cancel", "post", false]]);
+  });
+
   it("marks the search box after QuBe Sync refused the search's answer", async () => {
     const refusal = { token: "tok", choice: "use", message: "That answer couldn't be used: that customer is inactive", values: {} };
     const { html } = await asking(sample("near_match"), { refusal });
@@ -123,6 +142,13 @@ describe("kit: offered records, a decline and a search, at once", () => {
     const refusal = { token: "tok", choice: "rename", message: "That answer couldn't be used: that name is taken", values: { name: "Riverbend" } };
     const { html } = await asking(sample("name_clash"), { refusal });
     assert.ok(/<details class="qube-choice-disclosure" data-qube-disclosure open>[\s\S]*value="Riverbend"/.test(html));
+  });
+
+  it("fills a refused field only from the refusal's own values, never the prototype", async () => {
+    const prompt = { token: "tok", message: "?", choices: [{ id: "go", label: "Go", role: "answer", fields: [{ name: "constructor", type: "string", label: "C" }, { name: "toString", type: "string" }] }] };
+    const { html } = await asking(prompt, { refusal: { token: "tok", choice: "go", message: "No", values: {} } });
+    assert.ok(!/name="data\[constructor\]" value=/.test(html) && !/name="data\[toString\]" value=/.test(html));
+    assert.ok(/name="data\[constructor\]"[^>]*aria-invalid="true"/.test(html));
   });
 
   it("leaves a question without offered records or a promoted row as it was", async () => {
@@ -235,6 +261,14 @@ describe("kit: the question's button row and fields", () => {
     };
     const posted = { "data[records][a][action]": "use", "data[records][b][action]": "use", "data[records][b][taxable]": "true", "data[records][b][price]": "12.5", "data[records][c][action]": "use" };
     assert.deepStrictEqual(kit.answerData(choice, posted).records, { a: { action: "use" }, b: { action: "use", taxable: true, price: 12.5 }, c: { action: "use", taxable: false } });
+  });
+
+  it("takes the array express.urlencoded({ extended: true }) builds for small-integer row keys", () => {
+    const qs = require(require.resolve("qs", { paths: [require.resolve("express")] })); // what express.urlencoded({ extended: true }) parses with
+    const choice = { id: "proceed", fields: [{ name: "records", type: "rows", columns: [{ name: "action", type: "string" }, { name: "taxable", type: "boolean" }], rows: [{ key: "0", columns: ["action", "taxable"] }, { key: "1", columns: ["action"] }] }] };
+    const form = qs.parse("choice=proceed&data[records][0][action]=use&data[records][0][taxable]=true&data[records][1][action]=create");
+    assert.ok(Array.isArray(form.data.records));
+    assert.deepStrictEqual(kit.answerData(choice, form).records, { 0: { action: "use", taxable: true }, 1: { action: "create" } });
   });
 
   it("browses a search with an empty box, and still asks nothing for one letter", async () => {

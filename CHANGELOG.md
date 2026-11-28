@@ -10,12 +10,14 @@ kit's store contract grows too (below).
 
 **Before 0.4.0 serves any traffic**, an app on `qubesync/kit` adds these columns (README, "The
 store"; `schema.sql` has them) and gives its store `updateQuickbooksRecords(where, changes)`,
-`deleteSyncMarks(connectionId)` and `findQuickbooksRecords`' `where.state`. Every link read filters
-on the new columns, so without them every sync fails, and `configure` refuses a store without the
-two new methods. Run `qubesync/kit/store-tests` against your store.
+`countQuickbooksRecords(where)`, `quickbooksRecordKinds(where)`, `deleteSyncMarks(connectionId)`,
+and `findQuickbooksRecords`' `where.state` and `where.id`; `updateRequest` must write the
+`updatedAt` it's given (a link check's back-off reads it). Every link read filters on the new
+columns, so without them every sync fails, and `configure` refuses a store without the four new
+methods. Run `qubesync/kit/store-tests` against your store.
 
 ```sql
-ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20);
+ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20) NOT NULL DEFAULT 'realtime';
 ALTER TABLE qube_connections ADD COLUMN company_file_changed_at timestamp;
 ALTER TABLE qube_connections ADD COLUMN company_file_revision integer;
 ALTER TABLE qube_runs ADD COLUMN headline text;
@@ -24,6 +26,13 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN missing_since timestamp;
 ALTER TABLE qube_quickbooks_records ADD COLUMN review_since timestamp;
 ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
 ```
+
+Existing connections take `connection_type` `'realtime'`, as qube_rails' migration gives them (it
+was onboarding's only type before); a standard one is corrected by its next event or
+`connection.refreshType()`, so the column means the same in a Rails app and a Node one. On MySQL
+write `datetime(6)` for `timestamp` and `varchar(255)` for a `varchar` with no length, and say `NULL`
+on the timestamp columns (`ADD COLUMN stale_since datetime(6) NULL`): with
+`explicit_defaults_for_timestamp` off, MySQL makes an unqualified timestamp column `NOT NULL`.
 
 ### Changed
 
@@ -45,6 +54,10 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
   message, detail }`, the message a sentence from the answer's body and the detail its status. The
   run status shows it in place of "it couldn't be sent".
 - `run.errorDetail()` is the error's `hint` (an older error's `detail` still reads).
+- Disconnect lets a connection go whose only unended runs are starts refused as
+  `realtime_required`, as qube_rails does.
+- A rows answer from `express.urlencoded({ extended: true })`, which makes an array for row keys
+  0, 1, 2..., is read as it was posted rather than emptied.
 - A start QuBe Sync refuses with 422 `realtime_required` keeps its run, as state
   `realtime_required` with `error` `{ code, detail }`, rather than failing it (0.3.0 marked it
   `failed`). It isn't ended; the sync status reads `failed` with `retry`, and the run status shows
@@ -128,8 +141,9 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
 **Connections keep their type**
 - `qube_connections.connection_type` (`realtime`, `standard` or `simulated`), set when Connect makes
   the connection and kept up to date by its events; `connection.standard()` and
-  `connection.refreshType()` (reads it from QuBe Sync after an upgrade in the dashboard). A row from
-  before 0.4.0 has none until its next event; Connect takes it as the `connectionType` setting's.
+  `connection.refreshType()` (reads it from QuBe Sync after an upgrade in the dashboard). Rows from
+  before 0.4.0 take `realtime` (the column's default, as in qube_rails); `refreshType()` throws
+  `NotConnected` for a row QuBe Sync never made; an adopted connection keeps its type.
 - Connect takes `type=realtime` or `type=standard`, else the `connectionType` setting; any other
   answers 422. It sends back through setup only a never-connected connection of that type.
 - `Operation.start` on a known standard connection throws `RealtimeRequired`
@@ -183,8 +197,11 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
   `FieldView#optional`); a checkbox doesn't. A select starts on "Choose…" (`question.choose`).
 - A refused answer (422) keeps what was typed: `answerQuestion` resolves to `{ status: 303, error,
   refusal }` (`{ token, choice, message, values }`, the choice's text, number, checkbox and select
-  values, none kept over 1,000 characters), `qubesync/express` keeps it like an error (a
-  `qube_refusal` cookie, the session or `req.flash`) and `takeRefusal(req, res)` reads it once, and
+  values, none kept over 1,000 characters, and none in a cookie that would pass 4 KB),
+  `qubesync/express` keeps its message as any error (so `takeError` alone still shows it, as in
+  0.3.0) and the refusal beside it (a `qube_refusal` cookie, the session or `req.flash`);
+  `takeRefusal(req, res)`, called before `takeError`, reads it once (anything but its shape is
+  ignored) and takes the message off `takeError`, and
   `renderQuestion(status, { refusal })` shows the message inside the question with the refused
   choice's fields filled, `aria-invalid` and described by it (`QuestionView#errorId`,
   `FieldView#errorId`, `#invalid`, `#ariaInvalid`). A refusal for another question is ignored.

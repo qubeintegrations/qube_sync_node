@@ -702,11 +702,43 @@ describe("express: questions", () => {
     assert.ok(!/name="data\[rate\]" value=/.test(html));
     // Another question's refusal is ignored.
     assert.ok(!kit.renderQuestion(kept, { refusal: { ...refusal, token: "other" } }).includes("aria-invalid"));
-    // takeRefusal reads it back once.
+    // An app that reads only takeError still shows the message, as in 0.3.0.
+    assert.strictEqual(errorCookie(res), "That answer couldn't be used: count must be whole");
+    // takeRefusal reads it back; takeError after it leaves out the message the question shows.
     const reader = express();
-    reader.get("/", (req, res2) => res2.json(qube.takeRefusal(req, res2)));
-    const read = await request(reader, { method: "GET", path: "/", headers: { cookie: cookie.split(";")[0] } });
-    assert.deepStrictEqual(JSON.parse(read.text), refusal);
+    reader.get("/", (req, res2) => {
+      const taken = qube.takeRefusal(req, res2);
+      res2.json({ refusal: taken, error: qube.takeError(req, res2) });
+    });
+    const both = [cookie.split(";")[0], [].concat(res.headers["set-cookie"]).find((c) => c.startsWith("qube_error=")).split(";")[0]].join("; ");
+    const read = await request(reader, { method: "GET", path: "/", headers: { cookie: both } });
+    assert.deepStrictEqual(JSON.parse(read.text), { refusal, error: null });
+    // Taken once: from a session, a second read finds nothing.
+    const session = {};
+    const withSession = express();
+    withSession.use((req, _res, next) => {
+      req.session = session;
+      next();
+    });
+    withSession.post("/answer", (req, res2) => {
+      res2.redirect(303, "/");
+    });
+    withSession.get("/", (req, res2) => res2.json(qube.takeRefusal(req, res2)));
+    session.qubeRefusal = JSON.stringify(refusal);
+    assert.deepStrictEqual(JSON.parse((await request(withSession, { method: "GET", path: "/" })).text), refusal);
+    assert.strictEqual(JSON.parse((await request(withSession, { method: "GET", path: "/" })).text), null);
+    // Anything but a refusal's shape is ignored.
+    for (const bad of ["[]", "{}", JSON.stringify({ ...refusal, values: { name: 1 } }), JSON.stringify({ ...refusal, values: [] }), JSON.stringify({ ...refusal, token: 5 }), "not json"]) {
+      session.qubeRefusal = bad;
+      assert.strictEqual(JSON.parse((await request(withSession, { method: "GET", path: "/" })).text), null, bad);
+    }
+    // What was typed is dropped, the message kept, when the cookie would pass 4 KB.
+    answer(apiError(422, { code: "invalid", detail: "too long" }));
+    res = await request(app(), answerForm(run, { choice: "add", "data[name]": "é".repeat(400), "data[note]": "ü".repeat(400) }, account));
+    const wide = [].concat(res.headers["set-cookie"] || []).find((c) => c.startsWith("qube_refusal="));
+    assert.ok(wide.split(";")[0].length < 4000);
+    assert.deepStrictEqual(JSON.parse(decodeURIComponent(wide.split(";")[0].slice("qube_refusal=".length))).values, {});
+    assert.strictEqual(errorCookie(res), "That answer couldn't be used: too long");
     // Values over 1,000 characters aren't kept.
     answer(apiError(422, { code: "invalid", detail: "too long" }));
     res = await request(app(), answerForm(run, { choice: "add", "data[note]": "x".repeat(1001) }, account));

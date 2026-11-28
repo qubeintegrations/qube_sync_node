@@ -491,9 +491,10 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `latestRun(recordType, recordId, operation, { connectionId })` | a record's newest run of an operation (on that connection, with `connectionId`), or `null` |
 | `withRunLock(id, fn)` | as `withConnectionLock`, for a run |
 | `once(runId, deliveryId, fn)` | runs `fn` unless the run has taken that delivery id (`qube_notifications`), in the same transaction, and answers whether it ran |
-| `findQuickbooksRecords(where, { limit, lock })` | `qube_quickbooks_records` rows by `connectionId` and any of `kind`, `list`, `qbId`, `recordType`, `recordId`, in id order; `where.state` (`LINK_STATES`) narrows to `"current"` (`stale_since`, `missing_since` and `review_since` all `NULL`), `"stale"`, `"missing"` or `"review"` (that column not `NULL`) |
+| `findQuickbooksRecords(where, { limit, lock })` | `qube_quickbooks_records` rows by `connectionId` and any of `id`, `kind`, `list`, `qbId`, `recordType`, `recordId`, in id order; `where.state` (`LINK_STATES`) narrows to `"current"` (`stale_since`, `missing_since` and `review_since` all `NULL`), `"stale"`, `"missing"` or `"review"` (that column not `NULL`) |
 | `createQuickbooksRecord(fields)` / `updateQuickbooksRecord(id, changes)` / `deleteQuickbooksRecord(id)` | |
 | `updateQuickbooksRecords(where, changes)` | writes `changes` to every row `where` matches (as `findQuickbooksRecords` takes it), and answers how many |
+| `countQuickbooksRecords(where)` / `quickbooksRecordKinds(where)` | how many rows `where` matches; their distinct kinds (`SELECT COUNT(*)`, `SELECT DISTINCT kind`), so a link check never loads every stale row |
 | `deleteConnection(id)` | deletes the connection's runs (their notifications cascade), requests (their deliveries cascade), QuickBooks ids and sync marks, then the row; the kit calls it in a transaction |
 | `hasWorkGoing(connectionId, { endedStates })` | whether the connection has a run whose `state` isn't one of `endedStates`, or a request with no `endedAt` |
 | `getSyncMark(connectionId, workflow)` | the `qube_sync_marks` row, or `null` |
@@ -501,7 +502,7 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `advanceSyncMark(connectionId, workflow, startedAt)` | writes the mark, or moves it to `startedAt` when that's later: never back (`INSERT ... ON CONFLICT (connection_id, workflow) DO UPDATE ... WHERE started_at < EXCLUDED.started_at`) |
 | `pruneRuns({ states, before, limit })` | deletes up to `limit` runs in `states` whose `COALESCE(ended_at, updated_at)` is before `before`, and answers how many |
 | `pruneRequests({ before, limit })` | deletes up to `limit` requests whose `ended_at` is before `before`, and answers how many |
-| `createRequest(fields)` / `getRequest(id)` / `updateRequest(id, changes)` | a `qube_requests` row |
+| `createRequest(fields)` / `getRequest(id)` / `updateRequest(id, changes)` | a `qube_requests` row; `updateRequest` writes the `updatedAt` it's given (a link check's touch), else now |
 | `latestRequest(recordType, recordId, operation, { connectionId })` | as `latestRun`, for requests |
 | `withRequestLock(id, fn)` | as `withConnectionLock`, for a request |
 | `takeRequestDelivery(requestId, dedupeKey, { page, state })` | inserts the `qube_request_deliveries` row unless `(request_id, dedupe_key)` is taken (`ON CONFLICT DO NOTHING`), in the caller's transaction, and answers whether it did |
@@ -535,13 +536,14 @@ their indexes: copy those three `CREATE TABLE`s and their `CREATE INDEX`es from 
 
 **Upgrading to 0.4.0.** Before 0.4.0 serves any traffic, add these columns (every link read
 filters on them, so without them every link reads as unknown and every sync fails), and give your
-store `updateQuickbooksRecords`, `deleteSyncMarks` and `findQuickbooksRecords`' `where.state`, and
+store `updateQuickbooksRecords`, `countQuickbooksRecords`, `quickbooksRecordKinds`, `deleteSyncMarks`
+and `findQuickbooksRecords`' `where.state` and `where.id`, and
 keep the new fields (`connectionType`, `companyFileChangedAt`, `companyFileRevision`, `headline`,
 `staleSince`, `missingSince`, `reviewSince`, `reviewName`). `configure` refuses a store without the
-two new methods; run `qubesync/kit/store-tests` against yours.
+four new methods; run `qubesync/kit/store-tests` against yours.
 
 ```sql
-ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20);
+ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20) NOT NULL DEFAULT 'realtime';
 ALTER TABLE qube_connections ADD COLUMN company_file_changed_at timestamp;
 ALTER TABLE qube_connections ADD COLUMN company_file_revision integer;
 ALTER TABLE qube_runs ADD COLUMN headline text;
@@ -551,8 +553,14 @@ ALTER TABLE qube_quickbooks_records ADD COLUMN review_since timestamp;
 ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
 ```
 
-Existing connections keep `connection_type` `NULL` until their next event (or
-`connection.refreshType()`); Connect treats such a row as the `connectionType` setting's type.
+Existing connections take `connection_type` `'realtime'`, as qube_rails' migration gives them (it
+was onboarding's only type before); a standard one is corrected by its next event or
+`connection.refreshType()`, so the column means the same in a Rails app and a Node one. On MySQL
+write `datetime(6)` for `timestamp` and `varchar(255)` for a `varchar` with no length, and say `NULL`
+on the timestamp columns (`ADD COLUMN stale_since datetime(6) NULL`): with
+`explicit_defaults_for_timestamp` off, MySQL makes an unqualified timestamp column `NOT NULL`.
+
+
 
 ### The config file: `quickbooks-desktop/config.js`
 
@@ -1189,10 +1197,13 @@ it once.
 A refused answer (QuBe Sync's 422) goes back to its question with what was typed: `answerQuestion`
 resolves to `{ status: 303, error, refusal }`, `refusal` being `{ token, choice, message, values }`
 (the choice's text, number, checkbox and select fields; none kept over 1,000 characters in all).
-`takeRefusal(req, res)` reads it once, from the same places as `takeError` (a `qube_refusal`
-cookie). Pass it as `renderQuestion(status, { refusal })`: the question shows its message, and the
-refused choice's fields come back filled, `aria-invalid` and described by it. A refusal for another
-question is ignored.
+Its message is kept as any error is, so a page that only calls `takeError` still shows it.
+`takeRefusal(req, res)` is how a page also keeps what was typed: it reads the refusal once, from the
+same places as `takeError` (a `qube_refusal` cookie, which leaves out what was typed when it would
+pass 4 KB), and ignores anything that isn't a refusal's shape. Call it before `takeError`, which then
+leaves out the message, and pass it as `renderQuestion(status, { refusal })`: the question shows its
+message, and the refused choice's fields come back filled, `aria-invalid` and described by it. A
+refusal for another question is ignored.
 
 An answer QuBe Sync takes puts the run back to `running` at once (`operation.answered(token, {
 taken: true })`), so its status reads `sending`, not `needs_answer`, until the run's next webhook,

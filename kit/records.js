@@ -5,7 +5,7 @@
 // qbIdFor, findLinked, quickbooksRecord) as plain rows of qube_quickbooks_records.
 
 const { client } = require("./client");
-const { StoreConflict, UnknownOperation, LinkBeingChecked, LinkNeedsReview } = require("./errors");
+const { StoreConflict, UnknownOperation, LinkBeingChecked, LinkNeedsReview, NotConnected } = require("./errors");
 const { settings } = require("./settings");
 const { t } = require("./messages");
 const { familyFor, inLinkState } = require("./store");
@@ -110,7 +110,9 @@ class Connection {
   static async create(owner, { name = null, connectionType = null } = {}, store) {
     const using = store || settings().store;
     const [type, id] = recordKey(owner);
-    return new Connection(await using.createConnection({ ownerType: type, ownerId: id, name, status: "pending", connectionType }), using);
+    // No type given: the column's default, realtime.
+    const fields = { ownerType: type, ownerId: id, name, status: "pending", ...(blank(connectionType) ? {} : { connectionType }) };
+    return new Connection(await using.createConnection(fields), using);
   }
 
   /** Where its events go: QUBE_WEBHOOK_URL/connections/<id>. */
@@ -143,7 +145,7 @@ class Connection {
 
   // Reads its type from QuBe Sync (after an upgrade in the dashboard) and saves it.
   async refreshType() {
-    if (blank(this.qubeId)) return this.connectionType || null;
+    if (blank(this.qubeId)) throw new NotConnected(`QuBe Sync: connection ${this.id} has no qubeId yet`);
     const made = await client().getConnection(this.qubeId);
     const type = made && typeof made === "object" ? made.type : null;
     if (Connection.TYPES.includes(type) && type !== this.connectionType) await this.update({ connectionType: type });
@@ -248,7 +250,7 @@ class Connection {
     if (!found) return null;
 
     console.log(`QuBe Sync: connection ${this.id} adopted QuBe Sync's connection ${found.id}, made for it before its id was saved`);
-    await this.update({ qubeId: String(found.id) });
+    await this.update({ qubeId: String(found.id), ...(Connection.TYPES.includes(found.type) ? { connectionType: found.type } : {}) });
     return this.qubeId;
   }
 
@@ -314,19 +316,34 @@ class Connection {
     return row ? row.qbId : null;
   }
 
-  /** Its links still to be checked against the company file it opens now. */
-  async staleLinks(where = {}) {
-    return this.#links("stale", where);
+  /** Its links still to be checked against the company file it opens now (options.limit: at most so many). */
+  async staleLinks(where = {}, options = {}) {
+    return this.#links("stale", where, options);
   }
 
   /** Its links the company file it opens now doesn't have: unused, checked again on the next change. */
-  async missingLinks(where = {}) {
-    return this.#links("missing", where);
+  async missingLinks(where = {}, options = {}) {
+    return this.#links("missing", where, options);
   }
 
   /** Its links the new company file has under another name: unused until confirmLink or rejectLink. */
-  async reviewLinks(where = {}) {
-    return this.#links("review", where);
+  async reviewLinks(where = {}, options = {}) {
+    return this.#links("review", where, options);
+  }
+
+  /** Whether it has a stale link (of where's kind, say): one row read. */
+  async hasStaleLinks(where = {}) {
+    return (await this.#links("stale", where, { limit: 1 })).length > 0;
+  }
+
+  /** How many of its links are stale. */
+  async countStaleLinks(where = {}) {
+    return this.store.countQuickbooksRecords({ ...where, connectionId: this.id, state: "stale" });
+  }
+
+  /** The kinds its stale links have, sorted. */
+  async staleKinds() {
+    return [...(await this.store.quickbooksRecordKinds({ connectionId: this.id, state: "stale" }))].map(String).sort();
   }
 
   // While record's link here waits for its check, nothing is sent for it (Operation.start and
@@ -379,8 +396,9 @@ class Connection {
     return linkCheckModule().LinkCheck.start(this);
   }
 
-  async #links(state, where) {
-    return only(await this.store.findQuickbooksRecords({ ...where, connectionId: this.id, state }), state);
+  async #links(state, where, options = {}) {
+    const limit = options.limit === undefined ? {} : { limit: options.limit };
+    return only(await this.store.findQuickbooksRecords({ ...where, connectionId: this.id, state }, limit), state);
   }
 
   async #ownLinks(record, state) {
@@ -390,7 +408,7 @@ class Connection {
 
   async #ownReviewLink(link) {
     const linkId = link !== null && typeof link === "object" ? link.id : link;
-    const rows = blank(linkId) ? [] : (await this.reviewLinks()).filter((row) => String(row.id) === String(linkId));
+    const rows = blank(linkId) ? [] : (await this.reviewLinks({ id: linkId }, { limit: 1 })).filter((row) => String(row.id) === String(linkId));
     if (rows.length === 0) throw new TypeError(`QuBe Sync: link ${JSON.stringify(linkId)} isn't under review on connection ${this.id}`);
     return rows[0];
   }

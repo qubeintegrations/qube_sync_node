@@ -329,6 +329,23 @@ describe("kit: adopting QuBe Sync's connection for a row without a qubeId", () =
     assert.deepStrictEqual([fake.received[0].method, fake.received[0].path], ["GET", "/api/v2/connections"]);
   });
 
+  it("keeps the adopted connection's type, as qube_rails does", async () => {
+    const connection = await row();
+    assert.strictEqual(connection.connectionType, "realtime"); // the column's default
+    answer(data([qubeConnectionFor(connection, { type: "standard" })]));
+    await connection.adoptQubeConnection();
+    assert.strictEqual((await kit.Connection.get(connection.id)).connectionType, "standard");
+  });
+
+  it("refreshType reads the type from QuBe Sync, and throws NotConnected for a row QuBe Sync never made", async () => {
+    const connection = await row();
+    await assert.rejects(connection.refreshType(), kit.NotConnected);
+    await connection.update({ qubeId: "conn-q-1" });
+    answer(data({ id: "conn-q-1", type: "standard" }));
+    assert.strictEqual(await connection.refreshType(), "standard");
+    assert.strictEqual((await kit.Connection.get(connection.id)).connectionType, "standard");
+  });
+
   it("skips a connection made before the row (a row id used again)", async () => {
     const connection = await row();
     answer(data([qubeConnectionFor(connection, { created_at: new Date(Date.now() - 3600 * 1000).toISOString() })]));
@@ -1485,6 +1502,42 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     assert.ok(/^<div class="qube-run-status[^>]*>\n<p class="qube-run-summary">[^<]*<\/p>\n<p class="qube-error" role="alert">Changed<\/p>/.test(kit.renderRunStatus(run, { error: "Changed" })));
     assert.strictEqual(kit.renderQuestion(run, { error: "Changed" }), `<p class="qube-error" role="alert">Changed</p>`);
     assert.strictEqual(kit.renderRunStatus(run, { error: null }).includes("qube-error"), false);
+  });
+
+  it("shows a failure's message and hint from the error object, and an ended run's headline when no reason says it", async () => {
+    reset();
+    const { invoice, connection } = await fixtures();
+    const status = async () => kit.renderRunStatus(await kit.SyncStatus.latest(invoice, "create_invoice"));
+    const later = async (fields) => {
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      return makeRun(invoice, connection, fields);
+    };
+    await later({ state: "failed", endedAt: new Date(), headline: "ensure_customer failed: A customer named Riverbend exists.", error: { code: 3100, type: "name_in_use", message: "A customer named Riverbend exists", quickbooks_message: "The name is already in use.", hint: "Rename one of them." } });
+    let html = await status();
+    assert.ok(html.includes(`<p class="qube-run-reason">A customer named Riverbend exists.</p>`));
+    assert.ok(html.includes(`<p class="qube-run-error-detail">Rename one of them.</p>`));
+    assert.ok(!html.includes("qube-run-headline")); // the reason says it
+
+    await later({ state: "completed", outcome: "pushed_with_errors", endedAt: new Date(), headline: "1 of 3 records failed; the others went through." });
+    html = await status();
+    assert.ok(html.includes("qube-run-with-errors"));
+    assert.ok(html.includes(`<p class="qube-run-summary">Done, but some didn&#39;t go through</p>`));
+    assert.ok(html.includes(`<p class="qube-run-headline">1 of 3 records failed; the others went through.</p>`));
+
+    await later({ state: "running", headline: "Not shown while it runs." });
+    assert.ok(!(await status()).includes("qube-run-headline"));
+  });
+
+  it("shows a start refused as realtime_required with QuBe Sync's detail, and offers to try it again", async () => {
+    reset();
+    const { invoice, run } = await fixtures();
+    const detail = "Workflows run on realtime connections, and this connection is standard.";
+    await run.update({ state: "realtime_required", error: { code: "realtime_required", detail } });
+    const html = kit.renderRunStatus(await kit.SyncStatus.latest(invoice, "create_invoice"));
+    assert.ok(/data-qube-sync-status="failed"/.test(html));
+    assert.ok(/class="[^"]*qube-run-realtime_required/.test(html));
+    assert.ok(html.includes(`<p class="qube-run-summary">${detail}</p>`));
+    assert.ok(html.includes(`<form class="qube-retry-start-form" method="post" action="/qube/runs/${run.id}/retry_start">`));
   });
 
   it("offers to try an unconfirmed start again, and only then", async () => {

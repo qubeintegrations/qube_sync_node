@@ -40,9 +40,8 @@ class LinkCheck extends PlainRequest {
   static async start(connection) {
     if (!connection.connected() || blank(connection.qubeId)) return [];
 
-    const stale = await connection.staleLinks();
     const queued = [];
-    for (const kind of [...new Set(stale.map((row) => row.kind))].sort()) {
+    for (const kind of await connection.staleKinds()) {
       if (LinkCheck.idParam(kind) === null) {
         await settleUnqueryable(connection, kind);
         continue;
@@ -75,7 +74,7 @@ class LinkCheck extends PlainRequest {
         if (last && !dormant(last)) continue;
 
         // The back-off counts from this try.
-        if (last && blank(last.endedAt)) await connection.store.updateRequest(last.id, {});
+        if (last && blank(last.endedAt)) await connection.store.updateRequest(last.id, { updatedAt: LinkCheck.now() });
         await check.queue(connection, connection);
       } catch (err) {
         if (!(err instanceof APIError || isNoAnswer(err))) throw err;
@@ -109,13 +108,14 @@ class LinkCheck extends PlainRequest {
   static async queue(_record, connection) {
     const on = connection instanceof Connection ? connection : new Connection(connection);
     if (!on.connected() || LinkCheck.idParam(this.kind) === null) return null;
-    if ((await this.kindLinks(on)).length === 0) return null;
+    if (!(await on.hasStaleLinks({ kind: this.kind }))) return null;
 
     return super.queue(on, on);
   }
 
+  // Up to BATCH of the kind's stale links, oldest first.
   static async kindLinks(connection) {
-    return connection.staleLinks({ kind: this.kind });
+    return connection.staleLinks({ kind: this.kind }, { limit: LinkCheck.BATCH });
   }
 
   // Its record is its connection.
@@ -126,7 +126,7 @@ class LinkCheck extends PlainRequest {
   /** The ids asked about: up to BATCH of the kind's stale links. */
   async params() {
     const links = await this.constructor.kindLinks(this.connection);
-    const ids = links.slice(0, LinkCheck.BATCH).map((link) => link.qbId);
+    const ids = links.map((link) => link.qbId);
     return { [LinkCheck.idParam(this.constructor.kind)]: ids };
   }
 
@@ -234,7 +234,7 @@ async function settleUnqueryable(connection, kind) {
 async function report(connection, kind, { relinked, review, missing }) {
   const found = relinked.length + review.length;
   console.log(`QuBe Sync: connection ${connection.id}: ${kind} links checked: ${found} found (${review.length} to review), ${missing.length} missing`);
-  const staleLeft = (await connection.staleLinks()).length;
+  const staleLeft = await connection.countStaleLinks();
   const Events = settings().connectionEvents;
   await new Events(connection).linksChecked({ kind, found, relinked, review, missing, staleLeft });
 }
