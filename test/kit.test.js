@@ -315,6 +315,11 @@ describe("kit: Connection", () => {
 });
 
 describe("kit: adopting QuBe Sync's connection for a row without a qubeId", () => {
+  async function row0() {
+    reset();
+    return (await kit.Connection.create(tables.Account.add())).update({ qubeId: "conn-q-1" });
+  }
+
   async function row(fields = {}) {
     reset();
     const made = await kit.Connection.create(tables.Account.add(), fields);
@@ -335,6 +340,15 @@ describe("kit: adopting QuBe Sync's connection for a row without a qubeId", () =
     answer(data([qubeConnectionFor(connection, { type: "standard" })]));
     await connection.adoptQubeConnection();
     assert.strictEqual((await kit.Connection.get(connection.id)).connectionType, "standard");
+  });
+
+  it("refreshType with remember never writes revision 0 over a revision an event applied since it was loaded", async () => {
+    const row = await row0();
+    const loaded = await kit.Connection.get(row.id);
+    await row.update({ revision: 6 }); // an event, applied meanwhile
+    answer(data({ id: "conn-q-1", type: "realtime" }));
+    await loaded.refreshType({ remember: true });
+    assert.strictEqual((await kit.Connection.get(row.id)).revision, 6);
   });
 
   it("refreshType reads the type from QuBe Sync, and throws NotConnected for a row QuBe Sync never made", async () => {

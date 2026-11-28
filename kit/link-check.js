@@ -5,7 +5,8 @@
 // BATCH of its ids (ListID or TxnID). An id found with the same name is kept (current again, with
 // the answer's EditSequence); one found under another name waits for the app's review
 // (Connection#confirmLink / #rejectLink); one not found is kept as missing. A kind that can't be
-// looked up by id is kept as missing when the check starts. README, "A different company file".
+// looked up by id is kept as missing when the check starts, and so is one whose check failed
+// MAX_ATTEMPTS times since the last change. README, "A different company file".
 //
 // Its record is the connection, and its slug "qubesync.check_links:<kind>", so it needs no entry in
 // the operations setting. The stale rows are its state: a check queued again asks only about what
@@ -15,7 +16,9 @@ const { OPERATIONS } = require("../operations/index.js");
 const { APIError } = require("../client");
 const { isRefused, isNoAnswer } = require("./client");
 const { PlainRequest } = require("./request");
+const { OldFileWorkPending } = require("./errors");
 const { Connection, blank, only, CONNECTION_RECORD_TYPE } = require("./records");
+const { inLinkState } = require("./store");
 const { settings } = require("./settings");
 
 const SLUG_PREFIX = "qubesync.check_links:";
@@ -29,11 +32,6 @@ class LinkCheck extends PlainRequest {
     return entry ? entry.idParam || null : null;
   }
 
-  // The clock the retry wait reads (tests move it).
-  static now() {
-    return new Date();
-  }
-
   // Queues a check for each kind with stale links, when the connection is connected; a kind whose
   // check is still going keeps it. A kind with no id to query is settled as missing at once.
   // Resolves to the requests queued.
@@ -43,44 +41,83 @@ class LinkCheck extends PlainRequest {
     const queued = [];
     for (const kind of await connection.staleKinds()) {
       if (LinkCheck.idParam(kind) === null) {
-        await settleUnqueryable(connection, kind);
+        await LinkCheck.keepMissing(connection, kind);
         continue;
       }
       try {
         const row = await LinkCheck.for(kind).queue(connection, connection);
         if (row) queued.push(row);
       } catch (err) {
+        if (err instanceof OldFileWorkPending) {
+          console.log(`QuBe Sync: connection ${connection.id}: its ${kind} link check waits: ${err.message}`);
+          continue;
+        }
         if (!isRefused(err)) throw err;
         console.warn(`QuBe Sync: connection ${connection.id}: couldn't check its ${kind} links (${err.status})`);
+        await LinkCheck.giveUpIfExhausted(connection, kind);
       }
     }
     return queued;
   }
 
   // From Connection#waitForLinkCheck, for a held record's stale kinds: queues a kind's check again
-  // when its last one ended (or its queue got no answer) over RETRY_AFTER_MS ago, or it has none.
-  // Errors are logged: the caller still throws LinkBeingChecked.
+  // when its last one ended (or its queue got no answer) over RETRY_AFTER_MS ago, or it has none;
+  // one QuBe Sync took but never answered for NO_ANSWER_AFTER_MS is failed first. Errors are
+  // logged: the caller still throws LinkBeingChecked. Nothing is revived while it's stalled.
   static async revive(connection, staleKinds) {
     if (!connection.connected() || blank(connection.qubeId)) return;
 
     for (const kind of staleKinds) {
       try {
         if (LinkCheck.idParam(kind) === null) {
-          await settleUnqueryable(connection, kind);
+          await LinkCheck.keepMissing(connection, kind);
           continue;
         }
         const check = LinkCheck.for(kind);
         const last = await connection.store.latestRequest(CONNECTION_RECORD_TYPE, String(connection.id), check.slug, { connectionId: connection.id });
-        if (last && !dormant(last)) continue;
+        if (last && !dormant(last, connection)) continue;
 
-        // The back-off counts from this try.
-        if (last && blank(last.endedAt)) await connection.store.updateRequest(last.id, { updatedAt: LinkCheck.now() });
+        if (last && blank(last.endedAt) && !blank(last.qubeId)) {
+          if (!(await failUnanswered(connection, last))) continue;
+          if (await LinkCheck.giveUpIfExhausted(connection, kind)) continue;
+        } else if (last && blank(last.endedAt)) {
+          // The back-off counts from this try.
+          await connection.store.updateRequest(last.id, { updatedAt: new Date() });
+        }
         await check.queue(connection, connection);
       } catch (err) {
-        if (!(err instanceof APIError || isNoAnswer(err))) throw err;
+        if (!(err instanceof APIError || err instanceof OldFileWorkPending || isNoAnswer(err))) throw err;
         console.warn(`QuBe Sync: connection ${connection.id}: couldn't queue its ${kind} link check again (${err.name})`);
+        if (isRefused(err)) await LinkCheck.giveUpIfExhausted(connection, kind);
       }
     }
+  }
+
+  // A kind's stale links are kept as missing and reported once, since the last company file change
+  // and the kind's last check that answered, MAX_ATTEMPTS of its checks have failed (an error, a
+  // timeout, a discard, an answer it can't trust, no answer), or MAX_ATTEMPTS of its queues were
+  // refused for good (LASTING_REFUSALS). Resolves to whether it gave up.
+  static async giveUpIfExhausted(connection, kind) {
+    const { failures, refusals } = await recentFailures(connection, kind);
+    if (failures < LinkCheck.MAX_ATTEMPTS && refusals < LinkCheck.MAX_ATTEMPTS) return false;
+
+    const why = failures >= LinkCheck.MAX_ATTEMPTS ? `${LinkCheck.MAX_ATTEMPTS} failed tries` : `${LinkCheck.MAX_ATTEMPTS} refused queues`;
+    console.warn(`QuBe Sync: connection ${connection.id}: gave up on its ${kind} link check after ${why}; its links are kept as missing`);
+    await LinkCheck.keepMissing(connection, kind);
+    return true;
+  }
+
+  // A kind's stale links (one no query can look up, or one given up on): kept as missing, and
+  // reported like a checked batch.
+  static async keepMissing(connection, kind) {
+    const settled = await connection.store.transaction(async (tx) => {
+      const rows = only(await tx.findQuickbooksRecords({ connectionId: connection.id, kind, state: "stale" }), "stale");
+      const now = new Date();
+      const links = [];
+      for (const row of rows) links.push(await tx.updateQuickbooksRecord(row.id, { staleSince: null, missingSince: now }));
+      return links;
+    });
+    if (settled.length > 0) await report(connection, kind, { relinked: [], review: [], missing: settled });
   }
 
   /** The check for one kind, as its own class (a request is keyed by record and slug). */
@@ -130,37 +167,50 @@ class LinkCheck extends PlainRequest {
     return { [LinkCheck.idParam(this.constructor.kind)]: ids };
   }
 
-  // The answer settles each id it asked about that's still stale.
+  // The answer settles each id it asked about that's still stale (or was given up on). Reported
+  // here, inside the row's lock, so a linksChecked that throws rolls the answer back and the job's
+  // retry settles and reports it again. A late answer (to a check failed for no answer) is
+  // reported too, unless it settled nothing.
   async answered(event) {
+    const late = this.queuedRequest.ended();
     this.settled = await this.#settle(event);
-  }
-
-  // Every page is in (one: a query by id isn't paged): the app hears, and the next batch goes.
-  async done() {
-    const result = this.settled;
-    // An answer from the old file: ask the new one.
-    if (!result && this.#fromOldFile()) this.next = true;
-    if (!result) return;
-
+    if (!this.settled) return;
+    const { relinked, review, missing } = this.settled;
+    if (!(late && relinked.length === 0 && review.length === 0 && missing.length === 0)) await report(this.connection, this.constructor.kind, this.settled);
     this.next = true;
-    await report(this.connection, this.constructor.kind, result);
   }
 
-  // The links stay stale, unused: a held record queues the check again after RETRY_AFTER_MS.
+  // Every page is in (one: a query by id isn't paged). An answer from the old file asks the new
+  // one; one it can't trust fails the check.
+  async done() {
+    if (this.settled) return;
+    if (this.#fromOldFile()) {
+      this.next = true;
+    } else {
+      this.queuedRequest.state = "failed";
+      this.failedCheck = true;
+    }
+  }
+
+  // The links stay stale, unused: asked again on the next event or a held record's send (revive),
+  // until MAX_ATTEMPTS have failed.
   async failed(event) {
     this.logEvent(event);
+    this.failedCheck = true;
   }
 
-  // A next batch that can't be queued now is queued again by revive.
+  // After the row's lock: a give-up, and the next batch (revive queues one that can't go now).
   async handle(event) {
     await super.handle(event);
+    if (this.failedCheck && !this.#fromOldFile()) await LinkCheck.giveUpIfExhausted(this.connection, this.constructor.kind);
     if (!this.next) return;
 
     try {
       await this.constructor.queue(this.connection, this.connection);
     } catch (err) {
-      if (!(err instanceof APIError || isNoAnswer(err))) throw err;
+      if (!(err instanceof APIError || err instanceof OldFileWorkPending || isNoAnswer(err))) throw err;
       console.warn(`QuBe Sync: connection ${this.connection.id}: couldn't queue its next ${this.constructor.kind} link check (${err.name})`);
+      if (isRefused(err)) await LinkCheck.giveUpIfExhausted(this.connection, this.constructor.kind);
     }
   }
 
@@ -188,13 +238,15 @@ class LinkCheck extends PlainRequest {
     const result = { relinked: [], review: [], missing: [] };
     const now = new Date();
     for (const qbId of asked) {
-      const [link] = only(await connection.store.findQuickbooksRecords({ connectionId: connection.id, kind, qbId, state: "stale" }), "stale");
+      // Locked, as keepMissing and link do. A link given up on (missing) that this answer finds is found after all.
+      const [row] = await connection.store.findQuickbooksRecords({ connectionId: connection.id, kind, qbId }, { limit: 1, lock: true });
+      const link = row && (inLinkState(row, "stale") || inLinkState(row, "missing")) ? row : null;
       if (!link) continue; // settled already: a redelivery, or linked again by a run since
 
       const record = found.get(qbId);
       if (record) {
         await keep(connection, link, record, key, result);
-      } else {
+      } else if (inLinkState(link, "stale")) {
         result.missing.push(await connection.store.updateQuickbooksRecord(link.id, { staleSince: null, missingSince: now }));
       }
     }
@@ -212,23 +264,50 @@ LinkCheck.SLUG_PREFIX = SLUG_PREFIX;
 LinkCheck.BATCH = 50;
 // How long after a check ended (or a queue got no answer) a held record queues it again.
 LinkCheck.RETRY_AFTER_MS = 5 * 60 * 1000;
+// How long a check QuBe Sync took may go unanswered before a held record counts it failed.
+LinkCheck.NO_ANSWER_AFTER_MS = 60 * 60 * 1000;
+// Failed checks of a kind since the last company file change before its links are kept as missing.
+LinkCheck.MAX_ATTEMPTS = 3;
+LinkCheck.FAILED_STATES = Object.freeze(["error", "timed_out", "discarded", "failed"]);
+// Refusals QuBe Sync will give again for the same check (the others pass: a key, a rate limit).
+LinkCheck.LASTING_REFUSALS = Object.freeze([400, 404, 422]);
 
-function dormant(row) {
-  const since = !blank(row.endedAt) ? row.endedAt : blank(row.qubeId) ? row.updatedAt : null;
-  const at = time(since);
-  return at !== null && at < LinkCheck.now().getTime() - LinkCheck.RETRY_AFTER_MS;
+// Unanswered time counts only while the connection is connected: from the later of the row's last
+// change and the connection's (its last event: connected, resumed...).
+function dormant(row, connection) {
+  const now = Date.now();
+  if (!blank(row.endedAt)) return time(row.endedAt) < now - LinkCheck.RETRY_AFTER_MS;
+  if (blank(row.qubeId)) return time(row.updatedAt) < now - LinkCheck.RETRY_AFTER_MS;
+  return Math.max(time(row.updatedAt) || 0, time(connection.updatedAt) || 0) < now - LinkCheck.NO_ANSWER_AFTER_MS;
 }
 
-// Links of a kind no query can look up: kept as missing, and reported like a checked batch.
-async function settleUnqueryable(connection, kind) {
-  const settled = await connection.store.transaction(async (tx) => {
-    const rows = only(await tx.findQuickbooksRecords({ connectionId: connection.id, kind, state: "stale" }), "stale");
-    const now = new Date();
-    const links = [];
-    for (const row of rows) links.push(await tx.updateQuickbooksRecord(row.id, { staleSince: null, missingSince: now }));
-    return links;
+// Under the row's lock: false when an answer came meanwhile.
+async function failUnanswered(connection, row) {
+  return connection.store.withRequestLock(row.id, async (tx, locked) => {
+    if (!locked || !blank(locked.endedAt)) return false;
+    await tx.updateRequest(row.id, { state: "failed", endedAt: new Date(), error: { error_type: "no_answer" } });
+    return true;
   });
-  if (settled.length > 0) await report(connection, kind, { relinked: [], review: [], missing: settled });
+}
+
+// { failures, refusals } since the kind's last check that answered (and the last company file change).
+async function recentFailures(connection, kind) {
+  const rows = await connection.store.recentRequests({
+    connectionId: connection.id,
+    operation: LinkCheck.for(kind).slug,
+    since: connection.companyFileChangedAt || null,
+    limit: 4 * LinkCheck.MAX_ATTEMPTS,
+  });
+  let failures = 0;
+  let refusals = 0;
+  for (const row of rows) {
+    if (blank(row.endedAt)) continue;
+    if (!LinkCheck.FAILED_STATES.includes(row.state)) break; // it answered: the count starts again
+    const refused = isObject(row.error) && row.error.error_type === "refused";
+    if (!refused) failures += 1;
+    else if (LinkCheck.LASTING_REFUSALS.includes(row.error.status)) refusals += 1;
+  }
+  return { failures, refusals };
 }
 
 async function report(connection, kind, { relinked, review, missing }) {
@@ -258,7 +337,7 @@ async function keep(connection, link, record, key, result) {
     return;
   }
   const newName = blank(theirs) ? "" : String(theirs);
-  const row = await connection.store.updateQuickbooksRecord(link.id, { staleSince: null, reviewSince: new Date(), reviewName: newName, editSequence });
+  const row = await connection.store.updateQuickbooksRecord(link.id, { staleSince: null, missingSince: null, reviewSince: new Date(), reviewName: newName, editSequence });
   const found = blank(row.recordType) ? null : await settings().findRecord(row.recordType, row.recordId);
   result.review.push({ link: row, record: found === undefined ? null : found, oldName: link.name, newName });
 }

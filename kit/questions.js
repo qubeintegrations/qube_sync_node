@@ -16,7 +16,7 @@
 const { APIError } = require("../client");
 const { client, isNoAnswer } = require("./client");
 const { Run } = require("./records");
-const { RealtimeRequired } = require("./errors");
+const { RealtimeRequired, NotReady } = require("./errors");
 
 function operationModule() {
   return require("./operation");
@@ -163,7 +163,7 @@ async function retryStart({ runId, request }) {
   try {
     await found.run.retryStart();
   } catch (err) {
-    if (!(err instanceof APIError) && !(err instanceof RealtimeRequired) && !isNoAnswer(err)) throw err;
+    if (!(err instanceof APIError) && !(err instanceof RealtimeRequired) && !(err instanceof NotReady) && !isNoAnswer(err)) throw err;
     // Refused (the run is now failed) or no answer again (still unconfirmed): the status on the
     // page says which.
     console.warn(`QuBe Sync: run ${found.run.id}'s start retry didn't go through (${err.name}${err.code ? ` ${err.code}` : ""})`);

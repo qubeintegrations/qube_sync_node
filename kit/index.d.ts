@@ -330,7 +330,10 @@ export interface Store {
   /** Deletes the connection with its runs (and their notifications), requests (and their deliveries), QuickBooks ids and sync marks. Called inside a transaction. */
   deleteConnection(id: RowId): Promise<unknown>;
   /** Whether the connection has a run whose state isn't one of endedStates, or a request with no endedAt. */
-  hasWorkGoing(connectionId: RowId, options: { endedStates: readonly string[] }): Promise<boolean>;
+  hasWorkGoing(connectionId: RowId, options: { endedStates: readonly string[]; ignoringOperationPrefix?: string | null }): Promise<boolean>;
+  /** How many of the connection's requests of operation are in states, made at or after since (when given). */
+  /** A connection's requests of operation made at or after since (when given), newest first (id descending), at most limit. */
+  recentRequests(where: { connectionId: RowId; operation: string; since?: Date | null; limit: number }): Promise<QueuedRequestRow[]>;
 
   getSyncMark(connectionId: RowId, workflow: string): Promise<SyncMarkRow | null>;
   /** Writes the mark, or moves it to startedAt when that's later: never back. */
@@ -385,6 +388,22 @@ export declare class NotReady extends Error {}
 export declare class LinkBeingChecked extends NotReady {}
 /** The same for a record whose link the new company file has under another name: confirmLink or rejectLink it. */
 export declare class LinkNeedsReview extends NotReady {}
+/** A start or queue (or a retry) for a record whose last run or request, from before a company file change, may still be going at QuBe Sync. */
+export declare class OldFileWorkPending extends NotReady {}
+
+/** A record's last run or request from before its connection's company file change, settled with QuBe Sync before the record is sent again. */
+export declare const OldFileWork: {
+  readonly UNCONFIRMED_AFTER_MS: number;
+  readonly DELIVERY_WINDOW_MS: number;
+  readonly REASON: string;
+  old(row: RunRow | QueuedRequestRow | null | undefined, connection: Connection, kind: "run" | "request"): boolean;
+  /** Ends the run here once QuBe Sync confirms it's over, or throws OldFileWorkPending. */
+  settleRun(run: Run | RunRow | null | undefined, connection: Connection): Promise<void | null>;
+  /** Ends the request here once QuBe Sync confirms it's over (or discards it), or throws OldFileWorkPending. */
+  settleRequest(row: QueuedRequest | QueuedRequestRow | null | undefined, connection: Connection): Promise<void | null>;
+  checkHeldLinks(connection: Connection): Promise<void>;
+  lastSent(row: { createdAt: Date | null; updatedAt: Date | null }): number;
+};
 /** Operation.start was given a connection QuBe Sync hasn't made yet (no qubeId). */
 export declare class NotConnected extends TypeError {}
 /** An input's reference QuickBooks requires has no link and no name: thrown from input, so the start fails before anything is sent. */
@@ -608,7 +627,7 @@ export declare class Connection implements ConnectionRow {
   /** Whether to offer "Use a different company file": set up, and not simulated. */
   companyFileSwitchable(): boolean;
   /** Reads its type from QuBe Sync (after an upgrade) and saves it; NotConnected for a row with no qubeId. */
-  refreshType(): Promise<string | null>;
+  refreshType(options?: { using?: Client; remember?: boolean }): Promise<string | null>;
   /** Its links still to be checked against the company file it opens now. */
   staleLinks(where?: Partial<QuickbooksRecordWhere>, options?: { limit?: number }): Promise<QuickbooksRecordRow[]>;
   hasStaleLinks(where?: Partial<QuickbooksRecordWhere>): Promise<boolean>;
@@ -654,7 +673,16 @@ export declare class Connection implements ConnectionRow {
   /** For a row without a qubeId: QuBe Sync's connection made for it, adopted and saved, or null. */
   adoptQubeConnection(): Promise<string | null>;
   /** Keeps record's QuickBooks id for kind; an id linked to another record moves (logged). */
-  link(record: QubeRecord, options: LinkOptions): Promise<QuickbooksRecordRow>;
+  /** Inside holdingLinks the row is written stale; null when a current link stands (nothing written). */
+  link(record: QubeRecord, options: LinkOptions): Promise<QuickbooksRecordRow | null>;
+  /** Runs fn with link writing stale on this connection (reason logged), whichever Connection reaches it: for the old company file's answers. */
+  holdingLinks<T>(reason: string, fn: () => Promise<T> | T): Promise<T>;
+  /** Why link writes stale here now (inside holdingLinks for this connection), or null. */
+  linksHeldReason(): string | null;
+  /** Made before the customer last switched it to another company file: the old file's. */
+  beforeCompanyFileChange(row: { createdAt: Date | string | null }): boolean;
+  /** QuBe Sync has made it, set up or not: offer "Set up QuickBooks again". */
+  setUpAgain(): boolean;
   /** record's QuickBooks id for kind, else its one link in the kind's family (never across the name family), or null. */
   qbIdFor(record: QubeRecord, options: { kind: string }): Promise<string | null>;
   /** Your record linked to that QuickBooks id (through findRecord), or null; without a kind, throws when the id is in two families. */
@@ -963,10 +991,18 @@ export declare class LinkCheck extends PlainRequest<Connection> {
   static BATCH: number;
   /** How long after a check ended (or a queue got no answer) a held record queues it again. */
   static RETRY_AFTER_MS: number;
+  /** How long a check QuBe Sync took may go unanswered before a held record counts it failed. */
+  static NO_ANSWER_AFTER_MS: number;
+  /** Failed checks of a kind since the last company file change before its links are kept as missing. */
+  static MAX_ATTEMPTS: number;
+  static FAILED_STATES: readonly string[];
+  static giveUpIfExhausted(connection: Connection, kind: string): Promise<boolean>;
+  static keepMissing(connection: Connection, kind: string): Promise<void>;
   static kind: string;
   /** "list_id" or "txn_id": what kind's query looks records up by (the operations index's idParam), or null. */
   static idParam(kind: string): "list_id" | "txn_id" | null;
-  static now(): Date;
+  /** Refusals QuBe Sync will give again for a check: 400, 404 and 422. */
+  static LASTING_REFUSALS: readonly number[];
   static start(connection: Connection): Promise<QueuedRequest[]>;
   static revive(connection: Connection, kinds: readonly string[]): Promise<void>;
   /** The check class for one kind. */
@@ -1033,6 +1069,8 @@ export declare function connectQuickbooks(input: {
 }): Promise<Redirect | { status: 303 } | { status: 401 | 404 | 422 }>;
 /** POST quickbooks/connections/:id/company_file: to QuBe Sync's page for switching it to another company file. 404 for a simulated one. */
 export declare function switchCompanyFile(input: { request: any; id: RowId }): Promise<Redirect | { status: 401 | 404 }>;
+/** POST quickbooks/connections/:id/links/:linkId/confirm or /reject: a link under review settled, back to the page. */
+export declare function settleLink(input: { request: any; id: RowId; linkId: RowId; how: "confirm" | "reject" }): Promise<BackToPage | { status: 401 | 404 }>;
 /** POST quickbooks/connections/:id/onboarding: one of the account's connections back through setup. */
 export declare function resendOnboarding(input: { request: any; id: RowId }): Promise<Redirect | { status: 401 | 404 }>;
 /** DELETE quickbooks/connections/:id: QuBe Sync's connection, then the row with everything kept against it. */
@@ -1424,6 +1462,9 @@ export declare function renderQuestion(run: Run | SyncStatus | null | undefined,
 export declare function renderRunStatus(status: SyncStatus | Run | null | undefined, options?: RenderRunStatusOptions): string;
 /** A set-up connection's "Set up QuickBooks again" and (unless simulated) "Use a different company file" forms; "" while it isn't set up. mount: where connect() is mounted. */
 export declare function renderManageConnection(connection: Connection | null | undefined, options?: RenderOptions): string;
+/** A connection's links under review (the oldest REVIEW_LINKS_SHOWN), each with "Same record" and "Not the same"; "" with none. */
+export declare function renderReviewLinks(connection: Connection | null | undefined, options?: RenderOptions & { label?: (record: any) => string }): Promise<string>;
+export declare const REVIEW_LINKS_SHOWN: number;
 /** The behaviour script's tag (deferred), and with stylesheet: true the stylesheet's, served under mount by questions(). */
 export declare function renderAssets(options?: { mount?: string; stylesheet?: boolean; nonce?: string | null }): string;
 export declare function escapeHtml(value: unknown): string;

@@ -34,6 +34,7 @@ const STORE_METHODS = Object.freeze([
   "quickbooksRecordKinds",
   "deleteConnection",
   "hasWorkGoing",
+  "recentRequests",
   "getSyncMark",
   "advanceSyncMark",
   "deleteSyncMarks",

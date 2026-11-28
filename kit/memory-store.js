@@ -404,10 +404,22 @@ class MemoryStore {
     return true;
   }
 
-  async hasWorkGoing(connectionId, { endedStates }) {
+  // ignoringOperationPrefix: requests whose operation starts with it don't count (the kit's link checks).
+  async hasWorkGoing(connectionId, { endedStates, ignoringOperationPrefix = null }) {
     const on = (row) => same(row.connectionId, connectionId);
     const runs = this.#rows("runs", (row) => on(row) && !endedStates.includes(row.state));
-    return runs.length > 0 || this.#rows("requests", (row) => on(row) && row.endedAt === null).length > 0;
+    const counted = (row) => !ignoringOperationPrefix || !String(row.operation).startsWith(ignoringOperationPrefix);
+    return runs.length > 0 || this.#rows("requests", (row) => on(row) && row.endedAt === null && counted(row)).length > 0;
+  }
+
+  // A connection's requests of an operation made at or after since (when given), newest first (id
+  // descending), at most limit.
+  async recentRequests({ connectionId, operation, since = null, limit }) {
+    const from = since ? new Date(since).getTime() : null;
+    return this.#rows("requests", (row) => same(row.connectionId, connectionId) && row.operation === String(operation) && (from === null || row.createdAt >= from))
+      .sort((a, b) => b.id - a.id)
+      .slice(0, limit)
+      .map(loaded);
   }
 
   async pruneRuns({ states, before, limit }) {

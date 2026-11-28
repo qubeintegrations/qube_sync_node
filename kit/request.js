@@ -7,6 +7,10 @@ const { NotConnected } = require("./errors");
 const { Connection, QueuedRequest, recordKey, blank } = require("./records");
 const { settings } = require("./settings");
 
+function oldFileWork() {
+  return require("./old-file-work").OldFileWork;
+}
+
 // The request fields the job writes once a delivery is applied.
 const REQUEST_EVENT_FIELDS = Object.freeze(["qubeId", "state", "error", "pagesAnswered", "lastPage", "endedAt"]);
 const FINAL_STATES = Object.freeze(["error", "timed_out", "discarded"]);
@@ -34,6 +38,9 @@ class PlainRequest {
     }
 
     const on = connection instanceof Connection ? connection : new Connection(connection);
+    // The record's last request, if it's the old company file's, is settled with QuBe Sync first.
+    const [type, id] = recordKey(record);
+    await oldFileWork().settleRequest(await on.store.latestRequest(type, id, String(this.slug), { connectionId: on.id }), on);
     // A LinkCheck's record is the connection, which has no links of its own.
     if (!(record instanceof Connection)) await on.waitForLinkCheck(record, this.name);
     const { row, reused, paramsError } = await PlainRequest.#claim.call(this, record, on);
@@ -48,10 +55,18 @@ class PlainRequest {
   }
 
   // Sends a queue that got no answer again, with the same params and Idempotency-Key.
+  // One from before its connection's company file change is settled (OldFileWork) and the record
+  // queued afresh instead.
   static async retryQueue(queued) {
     if (!blank(queued.qubeId)) return queued;
     if (queued.state !== "queued") {
       throw new TypeError(`QuBe Sync: request ${queued.id} is ${queued.state}: only a queue that got no answer is sent again`);
+    }
+    if (queued.connection && queued.connection.beforeCompanyFileChange(queued)) {
+      const record = await this.recordFor(queued);
+      if (record === null) throw new TypeError(`QuBe Sync: request ${queued.id}'s ${queued.recordType} ${queued.recordId} is gone`);
+      await oldFileWork().settleRequest(queued, queued.connection);
+      return this.queue(record, queued.connection);
     }
     return PlainRequest.#sendQueue.call(this, queued);
   }
@@ -59,8 +74,10 @@ class PlainRequest {
   // Under the connection row's lock, so a double click finds the same row.
   static async #claim(record, connection) {
     const [type, id] = recordKey(record);
-    return connection.store.withConnectionLock(connection.id, async (tx) => {
+    return connection.store.withConnectionLock(connection.id, async (tx, locked) => {
       const going = await tx.latestRequest(type, id, this.slug, { connectionId: connection.id });
+      // From before the change since queue settled it: settled on the next try.
+      if (oldFileWork().old(going, new Connection(locked || { ...connection }, tx), "request")) oldFileWork().pending(going, "it's being settled");
       if (going && blank(going.endedAt)) return { row: going, reused: true };
 
       const fields = {
@@ -84,6 +101,8 @@ class PlainRequest {
   }
 
   static async #sendQueue(queued) {
+    // OldFileWork's margin counts from the last send.
+    await queued.update({ updatedAt: new Date() });
     let answer;
     try {
       const options = { webhookUrl: queued.webhookUrl(), idempotencyKey: queued.reference };
@@ -92,7 +111,8 @@ class PlainRequest {
       answer = await client().queue(this.operation, queued.connection.qubeId, queued.params || {}, options);
     } catch (err) {
       // A 4xx but 409 (the key in use by a call still in flight): nothing was queued.
-      if (isRefused(err) && err.status !== 409) await queued.update({ state: "failed", endedAt: new Date() });
+      // Its error says it was refused (and how), so a refused queue isn't taken for a failed answer.
+      if (isRefused(err) && err.status !== 409) await queued.update({ state: "failed", endedAt: new Date(), error: { error_type: "refused", status: err.status } });
       throw err;
     }
     const id = answer !== null && typeof answer === "object" && !blank(answer.id) ? String(answer.id) : null;
@@ -167,15 +187,17 @@ class PlainRequest {
       if (!row) return null;
       const connection = await tx.getConnection(row.connectionId);
       this.queuedRequest = new QueuedRequest(row, tx, connection ? new Connection(connection, tx) : null);
-      await this.#apply(event, tx);
-      return { row: { ...this.queuedRequest }, connection };
+      const changed = await this.#apply(event, tx);
+      return { row: { ...this.queuedRequest }, connection, changed };
     });
     if (!applied) {
       console.warn(`QuBe Sync: dropped ${event.event || event.type}: request ${this.queuedRequest.id} isn't there (deleted since, so it can't be applied)`);
       return;
     }
-    const { row, connection } = applied;
+    const { row, connection, changed } = applied;
     this.queuedRequest = new QueuedRequest(row, base, connection ? new Connection(connection, base) : null);
+    const on = this.queuedRequest.connection;
+    if (changed && on && on.beforeCompanyFileChange(this.queuedRequest)) await oldFileWork().checkHeldLinks(on);
   }
 
   logEvent(event) {
@@ -190,20 +212,31 @@ class PlainRequest {
     const row = this.queuedRequest;
     if (!this.#thisRequest(event)) {
       console.warn(`QuBe Sync: ${this.constructor.name} request ${row.id} skipped ${event.type} ${JSON.stringify(event.body && event.body.id)}: not this request`);
-      return;
+      return false;
     }
     const key = blank(event.dedupeKey) ? "" : String(event.dedupeKey);
-    if (!(await tx.takeRequestDelivery(row.id, key, { page: pageOf(event), state: String(event.state) }))) return;
+    if (!(await tx.takeRequestDelivery(row.id, key, { page: pageOf(event), state: String(event.state) }))) return false;
 
     if (blank(row.qubeId)) row.qubeId = event.id;
-    if (event.state === "response_received") await this.#pageAnswered(event, tx);
-    else if (event.state === "retryable") await this.#retryable(event, tx);
-    else if (FINAL_STATES.includes(event.state)) await this.#final(event);
-    else console.warn(`QuBe Sync: ${this.constructor.name} request ${row.id}: unknown state ${JSON.stringify(event.state)}`);
+    const connection = row.connection;
+    if (connection && connection.beforeCompanyFileChange(row)) {
+      await connection.holdingLinks(`request ${row.id} is the old company file's`, () => this.#applyState(event, tx));
+    } else {
+      await this.#applyState(event, tx);
+    }
 
     const changes = {};
     for (const field of REQUEST_EVENT_FIELDS) changes[field] = row[field] === undefined ? null : row[field];
     Object.assign(row, await tx.updateRequest(row.id, changes));
+    return true;
+  }
+
+  async #applyState(event, tx) {
+    const row = this.queuedRequest;
+    if (event.state === "response_received") await this.#pageAnswered(event, tx);
+    else if (event.state === "retryable") await this.#retryable(event, tx);
+    else if (FINAL_STATES.includes(event.state)) await this.#final(event);
+    else console.warn(`QuBe Sync: ${this.constructor.name} request ${row.id}: unknown state ${JSON.stringify(event.state)}`);
   }
 
   // Request events carry no connection id: the id is checked once the row has one.

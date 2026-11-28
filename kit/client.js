@@ -43,6 +43,19 @@ function client() {
   return made;
 }
 
+let quick = null;
+let quickAt = -1;
+
+/** A client that gives up fast (short timeouts, no retries): for lookups a page waits on. */
+function quickClient() {
+  if (!quick || quickAt !== settingsVersion()) {
+    const current = settings();
+    quick = new Client({ apiKey: current.apiKey, baseUrl: current.baseUrl, connectTimeout: 3000, timeout: 5000, maxRetries: 0 });
+    quickAt = settingsVersion();
+  }
+  return quick;
+}
+
 // QuBe Sync refused the call (a 4xx): nothing it would have done was done.
 function isRefused(err) {
   return err instanceof APIError && err.status >= 400 && err.status <= 499;
@@ -53,4 +66,4 @@ function isNoAnswer(err) {
   return Boolean(err) && !(err instanceof APIError) && NO_ANSWER_CODES.has(err.code);
 }
 
-module.exports = { client, isRefused, isNoAnswer };
+module.exports = { client, quickClient, isRefused, isNoAnswer };

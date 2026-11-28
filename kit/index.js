@@ -19,6 +19,7 @@ const { Operation } = require("./operation");
 const { ConnectionEvents } = require("./connection-events");
 const { PlainRequest } = require("./request");
 const { LinkCheck } = require("./link-check");
+const { OldFileWork } = require("./old-file-work");
 const { pruneRuns } = require("./prune");
 const job = require("./job");
 const onboarding = require("./onboarding");
@@ -46,6 +47,7 @@ module.exports = {
   NotReady: errors.NotReady,
   LinkBeingChecked: errors.LinkBeingChecked,
   LinkNeedsReview: errors.LinkNeedsReview,
+  OldFileWorkPending: errors.OldFileWorkPending,
   NotConnected: errors.NotConnected,
   MissingReference: errors.MissingReference,
   StoreConflict: errors.StoreConflict,
@@ -72,6 +74,7 @@ module.exports = {
   ConnectionEvents,
   PlainRequest,
   LinkCheck,
+  OldFileWork,
   // Pruning
   pruneRuns,
   // The webhook endpoint and the job
@@ -85,6 +88,7 @@ module.exports = {
   connectQuickbooks: onboarding.connectQuickbooks,
   resendOnboarding: onboarding.resendOnboarding,
   switchCompanyFile: onboarding.switchCompanyFile,
+  settleLink: onboarding.settleLink,
   disconnectQuickbooks: onboarding.disconnectQuickbooks,
   RUNS_GOING: onboarding.RUNS_GOING,
   DISCONNECT_NO_ANSWER: onboarding.DISCONNECT_NO_ANSWER,
@@ -106,6 +110,8 @@ module.exports = {
   renderQuestion: render.renderQuestion,
   renderRunStatus: render.renderRunStatus,
   renderManageConnection: render.renderManageConnection,
+  renderReviewLinks: render.renderReviewLinks,
+  REVIEW_LINKS_SHOWN: render.REVIEW_LINKS_SHOWN,
   renderAssets: render.renderAssets,
   escapeHtml: render.escapeHtml,
   QUESTION_SCRIPT_PATH: render.QUESTION_SCRIPT_PATH,

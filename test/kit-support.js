@@ -23,7 +23,9 @@ const WEBHOOK_URL = "https://app.example.com/webhooks/qube";
 // ---------------------------------------------------------------------------
 // The fake QuBe Sync: records every request, answers from a queue.
 
-const fake = { received: [], responses: [], base: null };
+// router: (request) → an answer for it, or undefined to take the queue's next (for tests that call
+// QuBe Sync's endpoints in an order that depends on the kit).
+const fake = { received: [], responses: [], base: null, router: null };
 
 const server = http.createServer((req, res) => {
   const chunks = [];
@@ -31,14 +33,16 @@ const server = http.createServer((req, res) => {
   req.on("end", () => {
     const url = new URL(req.url, "http://localhost");
     const text = Buffer.concat(chunks).toString("utf8");
-    fake.received.push({
+    const received = {
       method: req.method,
       path: url.pathname,
       query: Object.fromEntries(url.searchParams.entries()),
       headers: req.headers,
       body: text === "" ? undefined : JSON.parse(text),
-    });
-    const answer = fake.responses.length > 1 ? fake.responses.shift() : fake.responses[0] || {};
+    };
+    fake.received.push(received);
+    const routed = fake.router ? fake.router(received) : undefined;
+    const answer = routed !== undefined ? routed : fake.responses.length > 1 ? fake.responses.shift() : fake.responses[0] || {};
     if (answer.destroy) return req.socket.destroy();
     // before: something that happens while QuBe Sync has the request (a webhook that beats the
     // answer back).
@@ -244,6 +248,7 @@ function reset(extra = {}) {
   calls.length = 0;
   fake.received = [];
   fake.responses = [];
+  fake.router = null;
   capture();
   const store = kit.memoryStore();
   kit.configure({
@@ -312,7 +317,36 @@ function qubeConnectionFor(row, changes = {}) {
   return { id: "conn-q-lost", webhook_url: row.webhookUrl(), last_connected_at: null, name: row.name, created_at: new Date().toISOString(), ...changes };
 }
 
-// A test that waits for the fake, and puts console back.
+// ---------------------------------------------------------------------------
+// Time travel, as Rails' travel: every new Date() and Date.now() (the kit's and the store's) moved
+// on by ms from the real clock, until travelBack (or the test's end).
+
+const RealDate = Date;
+let travelled = 0;
+
+class TravelDate extends RealDate {
+  constructor(...args) {
+    if (args.length === 0) super(RealDate.now() + travelled);
+    else super(...args);
+  }
+  static now() {
+    return RealDate.now() + travelled;
+  }
+  static [Symbol.hasInstance](value) {
+    return value instanceof RealDate;
+  }
+}
+
+function travel(ms) {
+  travelled = ms;
+  global.Date = ms ? TravelDate : RealDate;
+}
+
+function travelBack() {
+  travel(0);
+}
+
+// A test that waits for the fake, and puts console and the clock back.
 function it(nodeIt, name, fn) {
   nodeIt(name, async () => {
     await ready;
@@ -320,6 +354,7 @@ function it(nodeIt, name, fn) {
       await fn();
     } finally {
       release();
+      travelBack();
     }
   });
 }
@@ -358,5 +393,7 @@ module.exports = {
   runBody,
   sign,
   qubeConnectionFor,
+  travel,
+  travelBack,
   it,
 };

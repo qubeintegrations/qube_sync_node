@@ -68,13 +68,13 @@ async function find(connection, qbId) {
   return row;
 }
 
+// Rails' travel(ms) { ... }: the clock moved on by ms for fn, then back.
 async function withClock(ms, fn) {
-  const real = kit.LinkCheck.now;
-  kit.LinkCheck.now = () => new Date(Date.now() + ms);
+  support.travel(ms);
   try {
     return await fn();
   } finally {
-    kit.LinkCheck.now = real;
+    support.travelBack();
   }
 }
 
@@ -303,7 +303,11 @@ describe("kit: LinkCheck answers", () => {
     await runEvent(connection, "connection.company_file_changed", { revision: 7 });
     answerQueues();
     await runEvent(connection, "connection.connected", { revision: 8 });
-    assert.strictEqual((await checks("customer")).length, 1); // the old one, still going
+    // The old one is ended, not reused, and the new file is asked at once.
+    assert.strictEqual((await checks("customer")).length, 2);
+    const ended = await kit.settings().store.getRequest(row.id);
+    assert.deepStrictEqual([ended.state, ended.error], ["failed", { error_type: "company_file_changed" }]);
+    assert.ok(!fake.received.some((r) => r.path.includes("/queued-requests/"))); // ended at once, no call
 
     await answerCheck(row, [RIVERBEND]);
     assert.strictEqual((await connection.staleLinks({ kind: "customer" })).length, 2);
@@ -314,6 +318,255 @@ describe("kit: LinkCheck answers", () => {
     assert.strictEqual(all.length, 2);
     await answerCheck(all[1], [RIVERBEND]);
     assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+  });
+
+  it("keeps a kind's links as missing, and reports them, once MAX_ATTEMPTS checks since the change have failed", async () => {
+    const { connection } = await checking();
+    support.capture();
+    for (let n = 1; n < kit.LinkCheck.MAX_ATTEMPTS; n += 1) {
+      await refuseCheck((await checks("invoice")).pop());
+      assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
+      answerQueues();
+      await connection.checkStaleLinks(); // the next event, or a held record, asks again
+    }
+    assert.strictEqual((await checks("invoice")).length, kit.LinkCheck.MAX_ATTEMPTS);
+    assert.ok(!calls.some((c) => c[0] === "linksChecked"));
+
+    await refuseCheck((await checks("invoice")).pop());
+    assert.deepStrictEqual(await connection.staleLinks({ kind: "invoice" }), []);
+    assert.deepStrictEqual((await connection.missingLinks({ kind: "invoice" })).map((l) => l.qbId), ["1A-1760999990"]);
+    assert.ok(calls.some((c) => c[0] === "linksChecked" && c[1] === "invoice"));
+    assert.match(loggedText(), new RegExp(`gave up on its invoice link check after ${kit.LinkCheck.MAX_ATTEMPTS}`));
+    await connection.checkStaleLinks();
+    assert.strictEqual((await checks("invoice")).length, kit.LinkCheck.MAX_ATTEMPTS);
+  });
+
+  it("counts an answer it can't trust as a failed check", async () => {
+    await checking();
+    const [row] = await checks("customer");
+    await answerCheck(row, { list_id: "80000024-1760999990" });
+    const after = await kit.settings().store.getRequest(row.id);
+    assert.strictEqual(after.state, "failed");
+    assert.ok(after.endedAt instanceof Date);
+  });
+
+  it("counts only checks since the last company file change", async () => {
+    const { connection } = await checking();
+    for (let n = 1; n < kit.LinkCheck.MAX_ATTEMPTS; n += 1) {
+      await refuseCheck((await checks("invoice")).pop());
+      answerQueues();
+      await connection.checkStaleLinks();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await runEvent(connection, "connection.company_file_changed", { revision: 7 });
+    answerQueues();
+    await runEvent(connection, "connection.connected", { revision: 8 });
+    await refuseCheck((await checks("invoice")).pop());
+    assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
+  });
+
+  it("queues again a check that got no answer for NO_ANSWER_AFTER_MS, when a held record is sent", async () => {
+    const { connection, invoice } = await checking();
+    const [row] = await checks("invoice");
+    const wait = async (ms) => withClock(ms, () => assert.rejects((async () => (await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"))(), kit.LinkBeingChecked));
+    await wait(kit.LinkCheck.RETRY_AFTER_MS + 1000);
+    assert.strictEqual((await checks("invoice")).length, 1); // it may still be waiting for the Web Connector
+
+    answerQueues();
+    await wait(kit.LinkCheck.NO_ANSWER_AFTER_MS + 1000);
+    const failed = await kit.settings().store.getRequest(row.id);
+    assert.deepStrictEqual([failed.state, failed.error], ["failed", { error_type: "no_answer" }]);
+    const all = await checks("invoice");
+    assert.strictEqual(all.length, 2);
+    assert.deepStrictEqual([all[1].state, all[1].qubeId], ["queued", "check-q-1"]);
+  });
+
+  it("revives nothing while the connection is stalled", async () => {
+    const { connection, invoice } = await checking();
+    await refuseCheck((await checks("invoice"))[0]);
+    await connection.update({ status: "stalled", stallReason: "not_checking_in" });
+    answerQueues();
+    await withClock(kit.LinkCheck.RETRY_AFTER_MS + 1000, () => assert.rejects((async () => (await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"))(), kit.LinkBeingChecked));
+    assert.strictEqual((await checks("invoice")).length, 1);
+  });
+
+  it("ends an old file's check at once on the next switch, though QuickBooks answered it and its webhook was lost", async () => {
+    const { connection } = await checking();
+    const [row] = await checks("customer");
+    support.travel(1000);
+    await runEvent(connection, "connection.company_file_changed", { revision: 7 });
+    answerQueues();
+    await runEvent(connection, "connection.connected", { revision: 8 });
+    assert.strictEqual((await kit.settings().store.getRequest(row.id)).state, "failed");
+    const all = await checks("customer");
+    assert.deepStrictEqual([all.length, all[1].state], [2, "queued"]);
+  });
+
+  it("locks each link it settles", async () => {
+    await checking();
+    // Every transaction's store is a view of the memory store: spy on its prototype.
+    const proto = Object.getPrototypeOf(kit.settings().store);
+    const real = proto.findQuickbooksRecords;
+    const locked = [];
+    proto.findQuickbooksRecords = function findQuickbooksRecords(where, options) {
+      if (options && options.lock && where.qbId) locked.push(where.qbId);
+      return real.call(this, where, options);
+    };
+    try {
+      await answerCheck((await checks("customer"))[0], [RIVERBEND]);
+    } finally {
+      proto.findQuickbooksRecords = real;
+    }
+    assert.ok(locked.includes("80000024-1760999990"));
+  });
+
+  it("counts failures since the kind's last check that answered: a batch that got through starts again", async () => {
+    const batch = kit.LinkCheck.BATCH;
+    kit.LinkCheck.BATCH = 1;
+    try {
+      const { connection } = await switched();
+      await connection.update({ status: "connected" });
+      support.capture();
+      answerQueues(12);
+      await connection.checkStaleLinks();
+      for (let n = 1; n < kit.LinkCheck.MAX_ATTEMPTS; n += 1) {
+        await refuseCheck((await checks("customer")).pop());
+        await connection.checkStaleLinks();
+      }
+      await answerCheck((await checks("customer")).pop(), [RIVERBEND]); // batch 1 answers; batch 2 goes
+      await refuseCheck((await checks("customer")).pop());
+      assert.strictEqual((await connection.staleLinks({ qbId: "80000025-1760999991" })).length, 1);
+      assert.doesNotMatch(loggedText(), /gave up/);
+    } finally {
+      kit.LinkCheck.BATCH = batch;
+    }
+  });
+
+  it("never counts a refused queue as a failed check, but gives up after MAX_ATTEMPTS refusals", async () => {
+    const { connection } = await checking();
+    support.capture();
+    answer({ status: 422, json: { errors: "no" } });
+    await refuseCheck((await checks("invoice"))[0]); // one failed check
+    for (let n = 1; n < kit.LinkCheck.MAX_ATTEMPTS; n += 1) await connection.checkStaleLinks();
+    assert.deepStrictEqual((await checks("invoice")).pop().error, { error_type: "refused", status: 422 });
+    assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1); // 1 failure, 2 refusals
+
+    await connection.checkStaleLinks();
+    assert.strictEqual((await connection.missingLinks({ kind: "invoice" })).length, 1);
+    assert.match(loggedText(), new RegExp(`gave up on its invoice link check after ${kit.LinkCheck.MAX_ATTEMPTS} refused queues`));
+  });
+
+  for (const status of [401, 403, 408, 429]) {
+    it(`doesn't give up on queues refused ${status}: that refusal passes`, async () => {
+      const { connection } = await checking();
+      support.capture();
+      answer({ status, json: { errors: "later" } });
+      await refuseCheck((await checks("invoice"))[0]);
+      for (let n = 0; n <= kit.LinkCheck.MAX_ATTEMPTS; n += 1) await connection.checkStaleLinks().catch(() => null);
+      assert.strictEqual((await checks("invoice")).filter((r) => r.state === "failed").length, kit.LinkCheck.MAX_ATTEMPTS + 1);
+      assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
+      assert.doesNotMatch(loggedText(), /gave up/);
+    });
+  }
+
+  it("reports a late answer to a check failed for no answer, and settles it", async () => {
+    const { connection, riverbend } = await checking();
+    const [row] = await checks("customer");
+    answerQueues();
+    await withClock(kit.LinkCheck.NO_ANSWER_AFTER_MS + 1000, async () => {
+      await assert.rejects((await kit.Connection.get(connection.id)).waitForLinkCheck(riverbend, "it"), kit.LinkBeingChecked);
+      assert.strictEqual((await kit.settings().store.getRequest(row.id)).state, "failed");
+      await answerCheck(row, [RIVERBEND, { list_id: "80000025-1760999991", full_name: "Northwind Builders" }]);
+    });
+    assert.deepStrictEqual(await connection.staleLinks({ kind: "customer" }), []);
+    assert.strictEqual(calls.filter((c) => c[0] === "linksChecked").length, 1);
+  });
+
+  // Rails' give_up_by_no_answer: MAX_ATTEMPTS checks in a row, each unanswered for NO_ANSWER_AFTER_MS.
+  async function giveUpByNoAnswer(connection, record) {
+    const wait = kit.LinkCheck.NO_ANSWER_AFTER_MS + 1000;
+    for (let i = 1; i <= kit.LinkCheck.MAX_ATTEMPTS; i += 1) {
+      await withClock(i * wait, () => kit.Connection.get(connection.id).then((c) => c.waitForLinkCheck(record, "it")).catch((err) => assert.ok(err instanceof kit.LinkBeingChecked)));
+    }
+  }
+
+  it("finds links it gave up on when a later answer from the new file has them", async () => {
+    const { connection, riverbend } = await checking();
+    const [first] = await checks("customer");
+    answerQueues(12);
+    await giveUpByNoAnswer(connection, riverbend);
+    assert.strictEqual((await connection.missingLinks({ kind: "customer" })).length, 2);
+
+    await answerCheck(first, [RIVERBEND]); // a late answer to the first try
+    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.deepStrictEqual((await connection.missingLinks({ kind: "customer" })).map((l) => l.qbId), ["80000025-1760999991"]);
+  });
+
+  it("gives up on a kind once MAX_ATTEMPTS checks in a row got no answer", async () => {
+    const { connection, invoice } = await checking();
+    answerQueues(12);
+    const wait = kit.LinkCheck.NO_ANSWER_AFTER_MS + 1000;
+    for (let i = 1; i < kit.LinkCheck.MAX_ATTEMPTS; i += 1) {
+      await withClock(i * wait, async () => assert.rejects((await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"), kit.LinkBeingChecked));
+    }
+    // The last no-answer is the third failed try: its links are kept as missing, and the record goes.
+    await withClock(kit.LinkCheck.MAX_ATTEMPTS * wait, async () => (await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"));
+    assert.ok((await checks("invoice")).every((r) => r.state === "failed"));
+    assert.strictEqual((await connection.missingLinks({ kind: "invoice" })).length, 1);
+  });
+
+  it("holds a link given up on and found later under another name for review, and confirming makes it current", async () => {
+    const { connection, riverbend } = await checking();
+    const [first] = await checks("customer");
+    answerQueues(12);
+    await giveUpByNoAnswer(connection, riverbend);
+    await answerCheck(first, [{ ...RIVERBEND, full_name: "Riverbend Plumbing" }]);
+    const [held] = await connection.reviewLinks({ qbId: "80000024-1760999990" });
+    assert.deepStrictEqual([held.missingSince, held.reviewName], [null, "Riverbend Plumbing"]);
+    await connection.confirmLink(held);
+    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+  });
+
+  it("reports again, and queues the next batch, when the job retries an answer whose linksChecked threw", async () => {
+    const batch = kit.LinkCheck.BATCH;
+    kit.LinkCheck.BATCH = 1;
+    const { Events } = support;
+    const real = Events.prototype.linksChecked;
+    try {
+      const { connection, riverbend } = await switched();
+      await connection.update({ status: "connected" });
+      answerQueues();
+      await connection.checkStaleLinks();
+      const [row] = await checks("customer");
+      let times = 0;
+      Events.prototype.linksChecked = async function linksChecked() {
+        times += 1;
+        if (times === 1) throw new Error("mailer down");
+      };
+      await assert.rejects(answerCheck(row, [RIVERBEND]), /mailer down/);
+      assert.strictEqual((await connection.staleLinks({ kind: "customer" })).length, 2); // rolled back
+      await answerCheck(row, [RIVERBEND]); // the job's retry
+      assert.strictEqual(times, 2);
+      assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+      assert.strictEqual((await checks("customer")).length, 2);
+    } finally {
+      Events.prototype.linksChecked = real;
+      kit.LinkCheck.BATCH = batch;
+    }
+  });
+
+  it("doesn't count time the connection was stalled as no answer", async () => {
+    const { connection, invoice } = await checking();
+    const [row] = await checks("invoice");
+    await withClock(2 * kit.LinkCheck.NO_ANSWER_AFTER_MS, async () => {
+      await runEvent(connection, "connection.stalled", { revision: 7 });
+      await runEvent(connection, "connection.resumed", { revision: 8 });
+    });
+    await withClock(2 * kit.LinkCheck.NO_ANSWER_AFTER_MS + kit.LinkCheck.RETRY_AFTER_MS + 1000, async () =>
+      assert.rejects((await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"), kit.LinkBeingChecked)
+    );
+    assert.strictEqual((await kit.settings().store.getRequest(row.id)).state, "queued");
+    assert.strictEqual((await checks("invoice")).length, 1);
   });
 
   it("leaves the links stale, unused, when the check fails", async () => {
@@ -576,7 +829,7 @@ describe("kit: connection.company_file_changed", () => {
 });
 
 describe("kit: renderManageConnection", () => {
-  it("offers Set up again and Use a different company file on a connected or stalled connection, only Set up again on a simulated one, and nothing while it isn't set up", async () => {
+  it("offers Set up again and Use a different company file on a connected or stalled connection, only Set up again on a simulated, pending or cancelled one, and nothing for one QuBe Sync never made", async () => {
     reset();
     const account = tables.Account.add();
     const connected = await makeConnection(account, { qubeId: "q-1" });
@@ -594,8 +847,10 @@ describe("kit: renderManageConnection", () => {
     assert.ok(shown.includes("qube-set-up-again-form"));
     assert.ok(!shown.includes("qube-use-different-company-file-form"));
     for (const status of ["pending", "setup_cancelled"]) {
-      assert.strictEqual(kit.renderManageConnection(await makeConnection(account, { qubeId: `q-${status}`, status })), "");
+      const shown = kit.renderManageConnection(await makeConnection(account, { qubeId: `q-${status}`, status }));
+      assert.ok(shown.includes("qube-set-up-again-form") && !shown.includes("qube-use-different-company-file-form"), status);
     }
+    assert.strictEqual(kit.renderManageConnection(await makeConnection(account, { qubeId: null, status: "pending" })), "");
     assert.strictEqual(kit.renderManageConnection(null), "");
   });
 });

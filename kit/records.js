@@ -4,11 +4,17 @@
 // QueuedRequest (qube_requests), each a row from the store with its methods. QuickBooks ids are kept through a connection (link,
 // qbIdFor, findLinked, quickbooksRecord) as plain rows of qube_quickbooks_records.
 
+const { AsyncLocalStorage } = require("async_hooks");
+
 const { client } = require("./client");
 const { StoreConflict, UnknownOperation, LinkBeingChecked, LinkNeedsReview, NotConnected } = require("./errors");
 const { settings } = require("./settings");
 const { t } = require("./messages");
 const { familyFor, inLinkState } = require("./store");
+
+// Which connections' links are held now (connection id → why), for this async context: whichever
+// Connection object a handler reaches, link writes stale on a held connection.
+const heldLinks = new AsyncLocalStorage();
 
 // The record key a LinkCheck request keeps: its record is the connection itself.
 const CONNECTION_RECORD_TYPE = "qube_connection";
@@ -125,6 +131,32 @@ class Connection {
   }
 
   /** Set up, and not being set up again: connected, or stalled since. */
+  /** Whether to offer "Set up QuickBooks again": QuBe Sync has made it, set up or not (pending after a company file change, or its setup cancelled). */
+  setUpAgain() {
+    return !blank(this.qubeId);
+  }
+
+  // Made before the customer last switched this connection to another company file: the old file's.
+  beforeCompanyFileChange(row) {
+    const changedAt = toDate(this.companyFileChangedAt);
+    const createdAt = row ? toDate(row.createdAt) : null;
+    return Boolean(changedAt) && Boolean(createdAt) && createdAt.getTime() < changedAt.getTime();
+  }
+
+  // Runs fn with link writing its rows stale on this connection (reason is logged), whichever
+  // Connection object reaches it (kept per connection id, for fn's async context): for the old
+  // company file's answers, so LinkCheck looks them up on the file it opens now.
+  async holdingLinks(reason, fn) {
+    const held = heldLinks.getStore() || {};
+    return heldLinks.run({ ...held, [String(this.id)]: String(reason) }, fn);
+  }
+
+  /** Why link writes stale here now, or null. */
+  linksHeldReason() {
+    const held = heldLinks.getStore();
+    return held && Object.prototype.hasOwnProperty.call(held, String(this.id)) ? held[String(this.id)] : null;
+  }
+
   setUp() {
     return this.status === "connected" || this.status === "stalled";
   }
@@ -144,11 +176,18 @@ class Connection {
   }
 
   // Reads its type from QuBe Sync (after an upgrade in the dashboard) and saves it.
-  async refreshType() {
+  // remember: on a row no event has typed (revision null), revision 0 says QuBe Sync confirmed its
+  // type, so Connect doesn't ask again; any event is newer. using: the client to ask with.
+  async refreshType({ using = client(), remember = false } = {}) {
     if (blank(this.qubeId)) throw new NotConnected(`QuBe Sync: connection ${this.id} has no qubeId yet`);
-    const made = await client().getConnection(this.qubeId);
+    const made = await using.getConnection(this.qubeId);
     const type = made && typeof made === "object" ? made.type : null;
     if (Connection.TYPES.includes(type) && type !== this.connectionType) await this.update({ connectionType: type });
+    if (remember) {
+      // Only over no revision at all: an event applied since this row was loaded keeps its own.
+      const row = await this.store.withConnectionLock(this.id, (tx, locked) => (locked && (locked.revision === null || locked.revision === undefined) ? tx.updateConnection(this.id, { revision: 0 }) : locked));
+      if (row) Object.assign(this, row);
+    }
     return this.connectionType || null;
   }
 
@@ -265,6 +304,9 @@ class Connection {
     const kindText = blank(kind) ? "" : String(kind);
     const qbIdText = blank(qbId) ? "" : String(qbId);
     if (qbIdText === "") throw new TypeError("QuBe Sync: link needs a qbId");
+    // Inside holdingLinks (a handler of a run or request from before the last company file change)
+    // the row is written stale, to be checked, and never displaces a current link.
+    const held = this.linksHeldReason();
 
     const list = familyFor(kindText);
     const [type, id] = recordKey(record);
@@ -276,6 +318,10 @@ class Connection {
           const lock = { limit: 1, lock: true };
           const [taken] = await tx.findQuickbooksRecords({ connectionId: this.id, list, qbId: qbIdText }, lock);
           const [mine] = await tx.findQuickbooksRecords({ connectionId: this.id, kind: kindText, recordType: type, recordId: id }, lock);
+          if (held && [taken, mine].some((found) => found && inLinkState(found, "current"))) {
+            console.log(`QuBe Sync: connection ${this.id}: kept no ${kindText} link for ${qbIdText}, a current link stands: ${held}`);
+            return null;
+          }
           if (this.#replaced(mine, taken)) {
             console.log(`QuBe Sync: connection ${this.id}: ${type} ${id}'s ${kindText} ${mine.qbId} replaced by ${qbIdText}`);
             await tx.deleteQuickbooksRecord(mine.id);
@@ -283,8 +329,8 @@ class Connection {
           if (this.#moved(taken, [type, id])) {
             console.warn(`QuBe Sync: connection ${this.id}: ${kindText} ${qbIdText} moved from ${taken.recordType} ${taken.recordId} to ${type} ${id}`);
           }
-          // Learned on the file it opens now: no longer the old file's.
-          const fields = { kind: kindText, list, qbId: qbIdText, recordType: type, recordId: id, staleSince: null, missingSince: null, reviewSince: null, reviewName: null };
+          // Learned on the file it opens now: no longer the old file's. Held: to be checked.
+          const fields = { kind: kindText, list, qbId: qbIdText, recordType: type, recordId: id, staleSince: held ? new Date() : null, missingSince: null, reviewSince: null, reviewName: null };
           if (editSequence !== null && editSequence !== undefined) fields.editSequence = String(editSequence);
           if (name !== null && name !== undefined) fields.name = name;
           const row = taken || mine;
@@ -380,14 +426,18 @@ class Connection {
 
   /** A link under review is the same record after all: current again, with the name QuickBooks has. */
   async confirmLink(link) {
-    const row = await this.#ownReviewLink(link);
-    return this.store.updateQuickbooksRecord(row.id, { name: blank(row.reviewName) ? row.name : row.reviewName, reviewSince: null, reviewName: null });
+    return this.store.transaction(async (tx) => {
+      const row = await this.#ownReviewLink(link, tx);
+      return tx.updateQuickbooksRecord(row.id, { name: blank(row.reviewName) ? row.name : row.reviewName, reviewSince: null, reviewName: null, missingSince: null, staleSince: null });
+    });
   }
 
   /** A link under review isn't the same record: kept as missing, so the record is matched by name (or added) next time. */
   async rejectLink(link) {
-    const row = await this.#ownReviewLink(link);
-    return this.store.updateQuickbooksRecord(row.id, { reviewSince: null, reviewName: null, missingSince: new Date() });
+    return this.store.transaction(async (tx) => {
+      const row = await this.#ownReviewLink(link, tx);
+      return tx.updateQuickbooksRecord(row.id, { reviewSince: null, reviewName: null, missingSince: new Date() });
+    });
   }
 
   // Queues the checks of its stale links (LinkCheck), when it's connected and has any. The kit
@@ -406,9 +456,11 @@ class Connection {
     return this.#links(state, { recordType: type, recordId: id });
   }
 
-  async #ownReviewLink(link) {
+  // Locked, so two settles of one link at once can't both take it.
+  async #ownReviewLink(link, tx) {
     const linkId = link !== null && typeof link === "object" ? link.id : link;
-    const rows = blank(linkId) ? [] : (await this.reviewLinks({ id: linkId }, { limit: 1 })).filter((row) => String(row.id) === String(linkId));
+    const found = blank(linkId) ? [] : await tx.findQuickbooksRecords({ connectionId: this.id, id: String(linkId), state: "review" }, { limit: 1, lock: true });
+    const rows = only(found, "review").filter((row) => String(row.id) === String(linkId));
     if (rows.length === 0) throw new TypeError(`QuBe Sync: link ${JSON.stringify(linkId)} isn't under review on connection ${this.id}`);
     return rows[0];
   }

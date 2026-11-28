@@ -16,6 +16,10 @@ import {
   LinkCheck,
   switchCompanyFile,
   renderManageConnection,
+  renderReviewLinks,
+  settleLink,
+  OldFileWork,
+  OldFileWorkPending,
   Run,
   StoreConflict,
   SyncStatus,
@@ -102,8 +106,8 @@ class CreateInvoice extends Operation<Invoice> {
     if (event.outcome !== "added") return;
     const output = event.output as { record?: { txn_id?: string; ref_number?: string } } | null;
     const txn = (output && output.record) || {};
-    const row: QuickbooksRecordRow = await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
-    this.record.status = row.qbId ? "sent" : this.record.status;
+    const row: QuickbooksRecordRow | null = await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
+    this.record.status = row && row.qbId ? "sent" : this.record.status;
   }
 
   async notification(event: NotificationEvent) {
@@ -175,7 +179,15 @@ async function companyFile(connection: Connection, invoice: Invoice): Promise<st
   const state: LinkState = "stale";
   const switched = await switchCompanyFile({ request: null, id: connection.id });
   const type: string | null = await connection.refreshType();
-  const html: string = renderManageConnection(connection, { csrfToken: "x", mount: "/app" });
+  const html: string = renderManageConnection(connection, { csrfToken: "x", mount: "/app" }) + (await renderReviewLinks(connection, { label: (r) => String(r.id) }));
+  const settled = await settleLink({ request: null, id: connection.id, linkId: 1, how: "confirm" });
+  void [settled.status, connection.setUpAgain(), connection.beforeCompanyFileChange({ createdAt: new Date() }), LinkCheck.MAX_ATTEMPTS, LinkCheck.LASTING_REFUSALS, connection.linksHeldReason()];
+  try {
+    await OldFileWork.settleRun(await Run.latestFor(invoice, "create_invoice"), connection);
+  } catch (err) {
+    if (err instanceof OldFileWorkPending) console.log("try again shortly", OldFileWork.UNCONFIRMED_AFTER_MS);
+  }
+  await connection.refreshType({ remember: true });
   return [stale.length, missing.length, waiting, checks.length, id, state, switched.status, type, connection.setUp(), connection.companyFileSwitchable(), html].join("");
 }
 void companyFile;

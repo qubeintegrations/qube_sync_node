@@ -3,7 +3,8 @@
 // Where one of your records stands with QuickBooks on one connection, for one operation, worked
 // out from the kit's rows (its runs and its link): never stored. The README's "Sync status" has
 // the rules. A run made before the connection last changed company file (companyFileChangedAt)
-// counts as none, and a stale link (not yet checked on the new file) as no link.
+// counts as none, unless it completed and the record's link has checked out on the new file, or it
+// hasn't ended here (being settled with QuBe Sync: sending); a stale link counts as no link.
 
 const { Run, recordKey, only } = require("./records");
 const { t } = require("./messages");
@@ -13,9 +14,14 @@ const STATUSES = Object.freeze(["not_sent", "sending", "needs_answer", "in_quick
 class SyncStatus {
   /** record's status on connection for operation (a slug). */
   static async for(connection, record, operation, { now = new Date() } = {}) {
-    const latest = await connection.latestRun(record, operation);
-    const run = latest && beforeFileChange(latest, connection) ? null : latest;
+    let run = await connection.latestRun(record, operation);
     const link = await newestLink(connection, record);
+    if (run && beforeFileChange(run, connection)) {
+      // Not ended here: being settled with QuBe Sync (OldFileWork), so it's on its way, not unsent.
+      if (!run.ended()) return new SyncStatus("sending", run, link, now);
+      // Otherwise it counts once it completed and the record's link checked out on this file.
+      if (!(run.state === "completed" && link)) run = null;
+    }
     return new SyncStatus(statusOf(run, link), run, link, now);
   }
 

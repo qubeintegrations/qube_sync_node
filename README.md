@@ -496,7 +496,8 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `updateQuickbooksRecords(where, changes)` | writes `changes` to every row `where` matches (as `findQuickbooksRecords` takes it), and answers how many |
 | `countQuickbooksRecords(where)` / `quickbooksRecordKinds(where)` | how many rows `where` matches; their distinct kinds (`SELECT COUNT(*)`, `SELECT DISTINCT kind`), so a link check never loads every stale row |
 | `deleteConnection(id)` | deletes the connection's runs (their notifications cascade), requests (their deliveries cascade), QuickBooks ids and sync marks, then the row; the kit calls it in a transaction |
-| `hasWorkGoing(connectionId, { endedStates })` | whether the connection has a run whose `state` isn't one of `endedStates`, or a request with no `endedAt` |
+| `hasWorkGoing(connectionId, { endedStates, ignoringOperationPrefix })` | whether the connection has a run whose `state` isn't one of `endedStates`, or a request with no `endedAt` (one whose `operation` starts with `ignoringOperationPrefix`, the kit's own link checks, aside) |
+| `countRequests({ connectionId, operation, states, since })` | how many of the connection's requests of `operation` are in `states`, made at or after `since` when given (a link check's failed tries) |
 | `getSyncMark(connectionId, workflow)` | the `qube_sync_marks` row, or `null` |
 | `deleteSyncMarks(connectionId)` | deletes every mark of the connection |
 | `advanceSyncMark(connectionId, workflow, startedAt)` | writes the mark, or moves it to `startedAt` when that's later: never back (`INSERT ... ON CONFLICT (connection_id, workflow) DO UPDATE ... WHERE started_at < EXCLUDED.started_at`) |
@@ -536,11 +537,12 @@ their indexes: copy those three `CREATE TABLE`s and their `CREATE INDEX`es from 
 
 **Upgrading to 0.4.0.** Before 0.4.0 serves any traffic, add these columns (every link read
 filters on them, so without them every link reads as unknown and every sync fails), and give your
-store `updateQuickbooksRecords`, `countQuickbooksRecords`, `quickbooksRecordKinds`, `deleteSyncMarks`
-and `findQuickbooksRecords`' `where.state` and `where.id`, and
+store `updateQuickbooksRecords`, `countQuickbooksRecords`, `quickbooksRecordKinds`, `countRequests`,
+`deleteSyncMarks`, `hasWorkGoing`'s `ignoringOperationPrefix` and `findQuickbooksRecords`'
+`where.state` and `where.id`, and
 keep the new fields (`connectionType`, `companyFileChangedAt`, `companyFileRevision`, `headline`,
 `staleSince`, `missingSince`, `reviewSince`, `reviewName`). `configure` refuses a store without the
-four new methods; run `qubesync/kit/store-tests` against yours.
+five new methods; run `qubesync/kit/store-tests` against yours.
 
 ```sql
 ALTER TABLE qube_connections ADD COLUMN connection_type varchar(20) NOT NULL DEFAULT 'realtime';
@@ -786,9 +788,12 @@ async disconnected() {
 A customer whose company file was renamed, moved, restored or replaced chooses "Use a different
 company file" for the connection: `POST quickbooks/connections/:id/company_file` (`switchCompanyFile`)
 renews the connection's links and sends them to its `links.company_file` (404 for a simulated
-connection). `renderManageConnection(connection, { mount, csrfToken })` writes that button and "Set up
-QuickBooks again" for a set-up connection (`connection.setUp()`), and nothing otherwise; the words
-are the messages' `connection.set_up_again` and `connection.use_different_company_file`.
+connection). `renderManageConnection(connection, { mount, csrfToken })` writes "Set up QuickBooks
+again" for any connection QuBe Sync has made (`connection.setUpAgain()`: `pending` right after a
+switch, or `setup_cancelled`, too, so the customer can finish the setup) and "Use a different company
+file" for a set-up one that isn't simulated (`connection.companyFileSwitchable()`); nothing for a row
+QuBe Sync never made. The words are the messages' `connection.set_up_again` and
+`connection.use_different_company_file`.
 
 QuBe Sync then sends `connection.company_file_changed`. The kit sets the connection back to
 `pending`, marks every QuickBooks id kept for it stale (`staleSince`, the ids kept), deletes its sync
@@ -798,6 +803,17 @@ marks, sets `companyFileChangedAt` and `companyFileRevision`, and calls your cla
 only, and a run made before the change no longer counts (the record reads `not_sent`). Linking a
 record again makes its row current. One that comes late (a retry after `connected`) still forgets
 the file when it's newer than `companyFileRevision`, leaving `status` and `revision` alone.
+
+Work from before the change is the old file's (`connection.beforeCompanyFileChange(row)`). A late
+event for such a run or request is still applied (state, outcome, revision) and your handlers still
+run, but no sync mark advances, and `connection.link` (so `linkReferences` too) writes nothing and
+resolves to `null`, logged, inside them (`connection.holdingLinks(reason, fn)`). `Operation.start`
+and `PlainRequest.queue` never reuse one that hasn't ended here (`starting`, `realtime_required`,
+running, or a queue QuBe Sync never confirmed), which a retry would send again with the old file's
+ids: a run is ended `cancelled` (`cancelReason` the messages' `status.company_file_changed`), a
+request `failed` (`error` `{ error_type: "company_file_changed" }`), logged, and a new one is made
+with a new reference. A link check from before the change is ended the same way, so `connected`
+asks the new file at once.
 
 On the next `connection.connected` the kit's `LinkCheck` queues a plain request per kind with stale
 links: `<kind>.query` by up to 50 ListIDs or TxnIDs (the operations index's `idParam`). QuickBooks
@@ -814,7 +830,14 @@ and still returns every record it has, so an id the answer leaves out is missing
   them stale again, so a customer who switches back gets them back.
 
 A kind no query can look up by id is kept as missing when the check starts. An answer with rows it
-didn't ask for, an odd shape, or to a check queued before the last change settles nothing. After
+didn't ask for or an odd shape settles nothing and fails the check (`state` `failed`); one to a
+check queued before the last change settles nothing. A check QuBe Sync took but never answered (its
+webhook lost) is failed (`error` `{ error_type: "no_answer" }`) and queued again when a held record
+is sent after `LinkCheck.NO_ANSWER_AFTER_MS` (an hour); nothing is revived while the connection is
+stalled. After `LinkCheck.MAX_ATTEMPTS` (3) failed checks of a kind since the last change (errors,
+timeouts, discards, answers it can't trust, no answer: `LinkCheck.FAILED_STATES`), its links still
+stale are kept as missing and reported in `linksChecked`, and that's logged; the next change starts
+the count again. After
 each batch your class's `linksChecked({ kind, found, relinked, review, missing, staleLeft })` runs
 (it logs by default); `staleLeft` is 0 once every check is done. `connection.checkStaleLinks()`
 starts the checks again by hand.
@@ -839,6 +862,16 @@ async linksChecked({ kind, review, missing, staleLeft }) {
 await connection.confirmLink(review.linkId); // the same record, renamed
 await connection.rejectLink(review.linkId);  // another record: matched by name (or added) when next sent
 ```
+
+Or let the kit ask: `await renderReviewLinks(connection, { mount, csrfToken, label })` lists the
+connection's links under review (the oldest `REVIEW_LINKS_SHOWN`, 100), each with its record (its
+type, or `label(record)`'s words), the name it was kept with and QuickBooks' name now, and "Same
+record" / "Not the same" buttons posting to `POST quickbooks/connections/:id/links/:linkId/confirm`
+and `/reject` (`settleLink`, and `connect()`'s routes), which call `confirmLink` / `rejectLink` and go
+back to the page (303). They're scoped like `company_file`: another account's connection, a link on
+another connection, or one not under review answers 404. It resolves to `""` when none is under
+review. The words are the messages' `connection.review_links.intro`, `.renamed`, `.same` and
+`.not_same`.
 
 #### QuickBooks ids
 
@@ -1465,6 +1498,8 @@ configure({
 | `status.stalled.other` | Syncing with QuickBooks has stopped for now. Check the computer with QuickBooks and its Web Connector. | any other stall reason |
 | `connection.set_up_again` | Set up QuickBooks again | `renderManageConnection` |
 | `connection.use_different_company_file` | Use a different company file | `renderManageConnection` |
+| `connection.review_links.intro`, `.renamed`, `.same`, `.not_same` | This company file has these records under other names. …; %{record} “%{old_name}” is “%{new_name}” in QuickBooks now.; Same record; Not the same | `renderReviewLinks` |
+| `status.company_file_changed` | its connection was switched to another company file | an old file's run's cancel reason |
 | `errors.not_starting` | This was already sent, so there's nothing to try again. | a retry of a start that isn't waiting (`NOT_STARTING`) |
 | `errors.not_quiet` | This was updated recently. Check again in a few minutes. | a redeliver of a run that isn't quiet (`NOT_QUIET`) |
 | `errors.no_update_yet` | There's no update yet. Check again in a few minutes. | a redeliver with nothing to send (`REDELIVERY_REFUSED[409]`) |

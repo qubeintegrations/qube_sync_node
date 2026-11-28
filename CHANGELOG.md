@@ -10,10 +10,11 @@ kit's store contract grows too (below).
 
 **Before 0.4.0 serves any traffic**, an app on `qubesync/kit` adds these columns (README, "The
 store"; `schema.sql` has them) and gives its store `updateQuickbooksRecords(where, changes)`,
-`countQuickbooksRecords(where)`, `quickbooksRecordKinds(where)`, `deleteSyncMarks(connectionId)`,
+`countQuickbooksRecords(where)`, `quickbooksRecordKinds(where)`, `countRequests(where)`,
+`deleteSyncMarks(connectionId)`, `hasWorkGoing`'s `ignoringOperationPrefix`,
 and `findQuickbooksRecords`' `where.state` and `where.id`; `updateRequest` must write the
 `updatedAt` it's given (a link check's back-off reads it). Every link read filters on the new
-columns, so without them every sync fails, and `configure` refuses a store without the four new
+columns, so without them every sync fails, and `configure` refuses a store without the five new
 methods. Run `qubesync/kit/store-tests` against your store.
 
 ```sql
@@ -216,6 +217,38 @@ on the timestamp columns (`ADD COLUMN stale_since datetime(6) NULL`): with
 - The storyboard's samples are QuBe Sync's current prompts (with roles and its wording), its
   refusal screen keeps what was typed, its search in a rows field returns only the row's kind, and
   its "nothing was sent" notice shows under the question.
+
+**qube_rails 0.3.1's company file follow-ups**
+- Work from before a company file change is the old file's (`connection.beforeCompanyFileChange(row)`):
+  a late event for such a run or request is still applied and your handlers still run, but no sync
+  mark advances, and `connection.link` (so `linkReferences`) writes nothing and resolves to `null`,
+  logged (`connection.holdingLinks`). Before, a run that completed on the old file just before the
+  switch, processed after it, recreated the deleted sync mark and made old-file ids current again.
+  `link` is typed `Promise<QuickbooksRecordRow | null>`.
+- `Operation.start` and `PlainRequest.queue` no longer reuse such a run or request when it hasn't
+  ended here: a run is ended `cancelled` (`cancelReason` from the new key
+  `status.company_file_changed`), a request `failed` (`error` `{ error_type: "company_file_changed"
+  }`), logged, and a new one is made with a new reference. A link check from before the switch is
+  ended the same way, so `connected` queues a fresh one at once.
+- Link checks that keep failing or never answer: one QuBe Sync took but never answered is failed
+  (`error_type` `no_answer`) and queued again after `LinkCheck.NO_ANSWER_AFTER_MS` (an hour), when a
+  held record is sent; nothing is revived while the connection is stalled. An answer a check can't
+  trust fails it. After `LinkCheck.MAX_ATTEMPTS` (3) failed checks of a kind since the last change
+  (`LinkCheck.FAILED_STATES`), its stale links are kept as missing and reported in `linksChecked`.
+  A store gives `countRequests({ connectionId, operation, states, since })`.
+- Disconnect isn't held up by the kit's own link checks (`hasWorkGoing`'s new
+  `ignoringOperationPrefix`).
+- "Set up QuickBooks again" shows for any connection QuBe Sync has made (`connection.setUpAgain()`),
+  `pending` after a switch and `setup_cancelled` included; "Use a different company file" still only
+  for a set-up, switchable one.
+- `renderReviewLinks(connection, { mount, csrfToken, label })` lists the links under review (the
+  oldest `REVIEW_LINKS_SHOWN`, 100) with "Same record" / "Not the same", posting to the new
+  `POST quickbooks/connections/:id/links/:linkId/confirm` and `/reject` (`settleLink`), scoped like
+  `company_file`. New keys `connection.review_links.intro`, `.renamed`, `.same`, `.not_same`.
+- Connect after upgrading: a pending row from before the type was kept takes `realtime`, so with
+  `connectionType: "standard"` Connect asks QuBe Sync the type of up to three never-connected rows
+  no event has typed (`revision` null) and reuses one whose type matches; a lookup that fails is
+  logged and skipped.
 
 **The rest**
 - `WorkflowRunEvent#headline` and `NotificationEvent#headline`: one plain sentence saying what

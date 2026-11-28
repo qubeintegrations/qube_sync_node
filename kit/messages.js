@@ -16,6 +16,7 @@ const MESSAGES = deepFreeze({
     not_started: "it couldn't be sent",
     cancelled: "Cancelled",
     cancel_reason: "it was stopped before it finished",
+    company_file_changed: "its connection was switched to another company file",
     needs_answer: "Needs your answer",
     starting: "Sending to QuickBooks",
     unconfirmed: "Still waiting for QuickBooks",
@@ -35,6 +36,12 @@ const MESSAGES = deepFreeze({
   connection: {
     set_up_again: "Set up QuickBooks again",
     use_different_company_file: "Use a different company file",
+    review_links: {
+      intro: "This company file has these records under other names. Check whether each is still the same record.",
+      renamed: "%{record} “%{old_name}” is “%{new_name}” in QuickBooks now.",
+      same: "Same record",
+      not_same: "Not the same",
+    },
   },
   errors: {
     not_starting: "This was already sent, so there's nothing to try again.",

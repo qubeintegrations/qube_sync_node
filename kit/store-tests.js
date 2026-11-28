@@ -650,6 +650,27 @@ function storeTests(makeStore, options) {
       assert.strictEqual(await store.hasWorkGoing(connection.id, { endedStates }), true);
       await store.updateRequest(request.id, { state: "response_received", endedAt: new Date() });
       assert.strictEqual(await store.hasWorkGoing(connection.id, { endedStates }), false);
+      // ignoringOperationPrefix: the kit's own link checks don't count.
+      await withRequest(store, connection, { operation: "qubesync.check_links:customer", reference: "check-x" });
+      assert.strictEqual(await store.hasWorkGoing(connection.id, { endedStates }), true);
+      assert.strictEqual(await store.hasWorkGoing(connection.id, { endedStates, ignoringOperationPrefix: "qubesync.check_links:" }), false);
+    });
+
+    it("lists a connection's requests of an operation since a time, newest first, at most limit", async () => {
+      const store = await makeStore();
+      const connection = await withConnection(store);
+      const other = await withConnection(store, { ownerId: "2" });
+      const op = "qubesync.check_links:invoice";
+      const first = await withRequest(store, connection, { operation: op, reference: "c1", state: "error" });
+      const second = await withRequest(store, connection, { operation: op, reference: "c2", state: "failed" });
+      const third = await withRequest(store, connection, { operation: op, reference: "c3", state: "queued" });
+      await withRequest(store, connection, { operation: "find_customer", reference: "c4", state: "failed" });
+      await withRequest(store, other, { operation: op, reference: "c5", state: "failed" });
+      const ids = async (where) => (await store.recentRequests(where)).map((r) => String(r.id));
+      assert.deepStrictEqual(await ids({ connectionId: connection.id, operation: op, limit: 10 }), [third, second, first].map((r) => String(r.id)));
+      assert.deepStrictEqual(await ids({ connectionId: connection.id, operation: op, limit: 2 }), [third, second].map((r) => String(r.id)));
+      assert.deepStrictEqual(await ids({ connectionId: connection.id, operation: op, limit: 10, since: new Date(Date.now() + 60 * 1000) }), []);
+      assert.strictEqual((await store.recentRequests({ connectionId: connection.id, operation: op, limit: 1 }))[0].state, "queued");
     });
 
     it("deletes a connection with its runs, notifications, requests, deliveries, QuickBooks ids and sync marks, and nothing else", async () => {

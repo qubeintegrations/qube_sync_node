@@ -122,6 +122,9 @@ function webhooks(options) {
  * your sign-in and CSRF protection. QuBe Sync's setup doesn't come back to your app: it tells the
  * connection by webhook.
  *
+ * POST /quickbooks/connections/:id/links/:linkId/confirm and /reject settle a link under review
+ * (settleLink, from renderReviewLinks) and go back to the page.
+ *
  * POST /quickbooks/connections/:id/company_file sends them to QuBe Sync's page for switching one of
  * their connections to another company file (switchCompanyFile; 404 for a simulated one).
  *
@@ -162,6 +165,14 @@ function connect(options) {
       send(req, res, await kit.switchCompanyFile({ request: req, id: req.params.id }));
     })
   );
+  for (const how of ["confirm", "reject"]) {
+    router.post(
+      `/quickbooks/connections/:id/links/:linkId/${how}`,
+      handler(async (req, res) => {
+        send(req, res, await kit.settleLink({ request: req, id: req.params.id, linkId: req.params.linkId, how }));
+      })
+    );
+  }
   const disconnect = handler(async (req, res) => {
     send(req, res, await kit.disconnectQuickbooks({ request: req, id: req.params.id }));
   });

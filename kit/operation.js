@@ -8,6 +8,10 @@ const { APIError } = require("../client");
 const { NotConnected, RealtimeRequired } = require("./errors");
 const { withoutNils } = require("./mapping");
 const { Connection, Run, recordKey, blank } = require("./records");
+
+function oldFileWork() {
+  return require("./old-file-work").OldFileWork;
+}
 const { settings } = require("./settings");
 
 // The run fields the job writes once an event is applied: the run as of that event, and whatever
@@ -56,6 +60,9 @@ class Operation {
     const on = connection instanceof Connection ? connection : new Connection(connection);
     // Known to be standard (connectionType): nothing is written or sent.
     if (on.standard()) throw new RealtimeRequired(t("status.realtime_required"));
+    // First, so a live old run is cancelled even while the record's links are checked.
+    const [type, id] = recordKey(record);
+    await oldFileWork().settleRun(await on.store.latestRun(type, id, String(this.slug), { connectionId: on.id }), on);
     await on.waitForLinkCheck(record, this.name);
     const { row, reused, inputError } = await Operation.#claimRun.call(this, record, on);
     if (inputError) throw inputError;
@@ -73,8 +80,11 @@ class Operation {
   // threw, kept once the lock's transaction commits).
   static async #claimRun(record, connection) {
     const [type, id] = recordKey(record);
-    return connection.store.withConnectionLock(connection.id, async (tx) => {
+    return connection.store.withConnectionLock(connection.id, async (tx, locked) => {
+      const now = new Connection(locked || { ...connection }, tx); // as the row is now
       const going = await tx.latestRun(type, id, this.slug, { connectionId: connection.id });
+      // From before the change since start settled it: settled on the next try.
+      if (oldFileWork().old(going, now, "run")) oldFileWork().pending(going, "it's being settled");
       if (going && !Run.ENDED_STATES.includes(going.state)) return { row: going, reused: true };
 
       const fields = {
@@ -116,13 +126,26 @@ class Operation {
     if (!Operation.RETRYABLE_STATES.includes(run.state)) {
       throw new TypeError(`QuBe Sync: run ${run.id} is ${run.state}: only a start that got no answer, or one refused as realtime_required, is sent again`);
     }
+    // One from before its connection's company file change is never sent again: settled with QuBe
+    // Sync (OldFileWork) and the record started afresh, or OldFileWorkPending is thrown.
+    if (run.connection && run.connection.beforeCompanyFileChange(run)) return Operation.#startAfresh.call(this, run);
     if (run.connection && run.connection.standard()) throw new RealtimeRequired(t("status.realtime_required"));
     if (run.state === "realtime_required") await run.update({ state: "starting", error: null });
 
     return Operation.#sendStart.call(this, run, run.input);
   }
 
+  // An old file's unconfirmed start: settled with QuBe Sync, then the record started as it is now.
+  static async #startAfresh(run) {
+    const record = await this.recordFor(run);
+    if (record === null) throw new TypeError(`QuBe Sync: run ${run.id}'s ${run.recordType} ${run.recordId} is gone`);
+    await oldFileWork().settleRun(run, run.connection);
+    return this.start(record, run.connection);
+  }
+
   static async #sendStart(run, input) {
+    // OldFileWork's margin counts from the last send.
+    await run.update({ updatedAt: new Date() });
     let started;
     try {
       started = await client().startRun(run.connection.qubeId, this.workflow, input === null ? undefined : input, {
@@ -253,6 +276,7 @@ class Operation {
     // Outside the lock, the run is read through the store again.
     const { run, connection } = applied;
     this.run = new Run({ ...run }, base, connection ? new Connection(connection, base) : null);
+    if (this.run.connection && this.run.connection.beforeCompanyFileChange(this.run)) await oldFileWork().checkHeldLinks(this.run.connection);
   }
 
   // A question the run asks: kept whole on the run, with its links (where to answer it, and where
@@ -312,7 +336,8 @@ class Operation {
       if (appRecord === null || appRecord === undefined) continue;
 
       const kind = blank(entry.type) ? entry.kind : entry.type;
-      linked.push(await this.connection.link(appRecord, { kind, qbId: entry.list_id, editSequence: entry.edit_sequence, name: entry.full_name }));
+      const row = await this.connection.link(appRecord, { kind, qbId: entry.list_id, editSequence: entry.edit_sequence, name: entry.full_name });
+      if (row) linked.push(row); // nothing inside holdingLinks
     }
     return linked;
   }
@@ -361,6 +386,20 @@ class Operation {
       return;
     }
 
+    if (event.type !== "notification" && event.type !== "workflow_run") return;
+
+    const connection = this.run.connection;
+    if (connection && connection.beforeCompanyFileChange(run)) {
+      // The old company file's: applied, and its handlers run, but it keeps no links or sync mark.
+      console.warn(`QuBe Sync: ${this.constructor.name} run ${run.id} was started before its connection's company file changed: ${event.event} keeps its links stale, to be checked, and no sync mark`);
+      await connection.holdingLinks(`run ${run.id} is the old company file's`, () => this.#applyEvent(event, tx, true));
+    } else {
+      await this.#applyEvent(event, tx, false);
+    }
+  }
+
+  async #applyEvent(event, tx, oldFile) {
+    const { run } = this;
     if (event.type === "notification") {
       // Taken once per delivery_id, its row written in this lock's transaction: the row and the
       // handler's writes commit together, or neither does.
@@ -368,7 +407,6 @@ class Operation {
       await tx.once(run.id, deliveryId, () => this.notification(event));
       return;
     }
-    if (event.type !== "workflow_run") return;
     // Applied already, or older than what was.
     if (!event.newerThan(run.revision)) return;
 
@@ -388,7 +426,7 @@ class Operation {
     if (asking) {
       await this.question(event);
     } else if (event.event === "workflow_run.completed") {
-      await tx.advanceSyncMark(run.connectionId, this.constructor.workflow, run.createdAt);
+      if (!oldFile) await tx.advanceSyncMark(run.connectionId, this.constructor.workflow, run.createdAt);
       await this.ended(event);
     } else if (Operation.#stopped(event)) {
       await this.failed(event);
