@@ -29,10 +29,12 @@ const STORE_METHODS = Object.freeze([
   "createQuickbooksRecord",
   "updateQuickbooksRecord",
   "deleteQuickbooksRecord",
+  "updateQuickbooksRecords",
   "deleteConnection",
   "hasWorkGoing",
   "getSyncMark",
   "advanceSyncMark",
+  "deleteSyncMarks",
   "pruneRuns",
   "pruneRequests",
   "createRequest",
@@ -57,6 +59,9 @@ const STORE_COLUMNS = Object.freeze({
     status: "status",
     stallReason: "stall_reason",
     revision: "revision",
+    connectionType: "connection_type",
+    companyFileChangedAt: "company_file_changed_at",
+    companyFileRevision: "company_file_revision",
     createdAt: "created_at",
     updatedAt: "updated_at",
   }),
@@ -79,6 +84,7 @@ const STORE_COLUMNS = Object.freeze({
     links: "links",
     runUrl: "run_url",
     cancelUrl: "cancel_url",
+    headline: "headline",
     createdAt: "created_at",
     updatedAt: "updated_at",
   }),
@@ -98,6 +104,10 @@ const STORE_COLUMNS = Object.freeze({
     name: "name",
     recordType: "record_type",
     recordId: "record_id",
+    staleSince: "stale_since",
+    missingSince: "missing_since",
+    reviewSince: "review_since",
+    reviewName: "review_name",
     createdAt: "created_at",
     updatedAt: "updated_at",
   }),
@@ -157,10 +167,33 @@ function familyFor(kind) {
   return text;
 }
 
+// A link's states, for findQuickbooksRecords' where.state and updateQuickbooksRecords: "current"
+// (none of the three set: the only links the kit reads), "stale" (the old company file's, after
+// connection.company_file_changed, until checked), "missing" (the new file hasn't it) and "review"
+// (the new file has it under another name). The kit checks each row it reads too.
+const LINK_STATES = Object.freeze(["current", "stale", "missing", "review"]);
+
+function linkState(row) {
+  if (!row) return null;
+  if (row.staleSince !== null && row.staleSince !== undefined) return "stale";
+  if (row.reviewSince !== null && row.reviewSince !== undefined) return "review";
+  if (row.missingSince !== null && row.missingSince !== undefined) return "missing";
+  return "current";
+}
+
+function inLinkState(row, state) {
+  const own = linkState(row);
+  if (state === "current") return own === "current";
+  if (state === "stale") return row.staleSince !== null && row.staleSince !== undefined;
+  if (state === "missing") return row.missingSince !== null && row.missingSince !== undefined;
+  if (state === "review") return row.reviewSince !== null && row.reviewSince !== undefined;
+  throw new TypeError(`QuBe Sync: a link's state is one of ${LINK_STATES.join(", ")}, not ${JSON.stringify(state)}`);
+}
+
 // The methods value is missing, for the store setting's check.
 function missingStoreMethods(value) {
   if (!value || (typeof value !== "object" && typeof value !== "function")) return STORE_METHODS.slice();
   return STORE_METHODS.filter((name) => typeof value[name] !== "function");
 }
 
-module.exports = { STORE_METHODS, STORE_COLUMNS, JSON_COLUMNS, NAME_KINDS, familyFor, missingStoreMethods };
+module.exports = { STORE_METHODS, STORE_COLUMNS, JSON_COLUMNS, NAME_KINDS, LINK_STATES, linkState, inLinkState, familyFor, missingStoreMethods };

@@ -34,6 +34,33 @@ function renderRunStatus(statusOrRun, options) {
 }
 
 /**
+ * A set-up connection's actions, for the page that shows its QuickBooks status: "Set up QuickBooks
+ * again" and, unless it's simulated, "Use a different company file", each a form posting to the
+ * connect router (mounted at mount). Nothing while it isn't set up: offer Connect then. The words
+ * are the messages' connection.set_up_again and connection.use_different_company_file.
+ */
+function renderManageConnection(connection, options) {
+  const opts = options || {};
+  if (!connection || typeof connection.setUp !== "function" || !connection.setUp()) return "";
+  const { ctx } = renderer(opts);
+  const base = `${String(opts.mount || "").replace(/\/+$/, "")}/quickbooks/connections/${encodeURIComponent(String(connection.id))}`;
+  const button = (name, url, key) =>
+    [
+      `<form class="${name}-form" method="post" action="${ctx.escape(url)}" data-turbo="false">`,
+      ctx.csrf,
+      `<button type="submit" class="${ctx.escape(ctx.classes("button_secondary", name))}">${ctx.escape(ctx.t(key))}</button>`,
+      `</form>`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  const html = [`<div class="qube-manage-connection" id="qube-manage-connection-${ctx.escape(connection.id)}">`];
+  html.push(button("qube-set-up-again", `${base}/onboarding`, "connection.set_up_again"));
+  if (connection.companyFileSwitchable()) html.push(button("qube-use-different-company-file", `${base}/company_file`, "connection.use_different_company_file"));
+  html.push(`</div>`);
+  return html.join("\n");
+}
+
+/**
  * The behaviour script's tag (deferred, with your CSP nonce when you pass one) and, with
  * stylesheet: true, the opt-in stylesheet's, for your layout's <head>. mount is where the
  * questions router (which serves them) is mounted.
@@ -62,4 +89,4 @@ function isRun(value) {
   return Boolean(value) && typeof value.summaryText === "function" && typeof value.openQuestion === "function";
 }
 
-module.exports = { renderQuestion, renderRunStatus, renderAssets, escapeHtml, QUESTION_SCRIPT_PATH, STYLESHEET_PATH, ASSET_ROUTES };
+module.exports = { renderQuestion, renderRunStatus, renderManageConnection, renderAssets, escapeHtml, QUESTION_SCRIPT_PATH, STYLESHEET_PATH, ASSET_ROUTES };

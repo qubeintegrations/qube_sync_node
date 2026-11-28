@@ -17,6 +17,8 @@ const { t } = require("./messages");
 
 // The statuses of a connection that has never connected.
 const NEVER_CONNECTED = Object.freeze(["pending", "setup_cancelled"]);
+// The types Connect makes.
+const CONNECT_TYPES = Object.freeze(["realtime", "standard"]);
 
 /**
  * POST quickbooks/connections, from a "Connect QuickBooks Desktop" button, with an optional name.
@@ -35,18 +37,23 @@ const NEVER_CONNECTED = Object.freeze(["pending", "setup_cancelled"]);
  * on a new row instead, connected as it's made, and resolves to { status: 303 }: back to the page.
  * In production it's { status: 404 }.
  */
-async function connectQuickbooks({ request, name, another = false, simulated = false } = {}) {
+async function connectQuickbooks({ request, name, another = false, simulated = false, type } = {}) {
   const account = await signedInAccount(request, "a connect");
   if (!account) return { status: 401 };
   if (simulated) return connectSimulated(account, name);
 
+  const wanted = blank(type) ? settings().connectionType : String(type);
+  if (!CONNECT_TYPES.includes(wanted)) return { status: 422 };
+
   if (!another) {
-    // Newest first, as the store lists them.
-    const waiting = (await Connection.ownedBy(account)).find((connection) => NEVER_CONNECTED.includes(connection.status));
+    // Newest first, as the store lists them. A row from before 0.4 has no type: the setting's.
+    const waiting = (await Connection.ownedBy(account)).find(
+      (connection) => NEVER_CONNECTED.includes(connection.status) && (connection.connectionType || settings().connectionType) === wanted
+    );
     if (waiting) return sendToSetup(waiting);
   }
 
-  const made = await Connection.create(account, { name: connectionName(name) });
+  const made = await Connection.create(account, { name: connectionName(name), connectionType: wanted });
   return sendToSetup(made, { fresh: true });
 }
 
@@ -64,6 +71,23 @@ async function resendOnboarding({ request, id } = {}) {
   if (!connection || !isOwnedBy(connection, account)) return { status: 404 };
 
   return sendToSetup(connection);
+}
+
+/**
+ * POST quickbooks/connections/:id/company_file: sends the customer to switch one of the signed-in
+ * account's connections to another company file (its links.company_file, renewed as onboarding's
+ * is). QuBe Sync then sends connection.company_file_changed. Resolves to { status: 303, location },
+ * { status: 401 }, or { status: 404 } for a simulated connection, one QuBe Sync never answered, or
+ * another account's.
+ */
+async function switchCompanyFile({ request, id } = {}) {
+  const account = await signedInAccount(request, "a company file switch");
+  if (!account) return { status: 401 };
+
+  const connection = await Connection.get(String(id));
+  if (!connection || !isOwnedBy(connection, account) || blank(connection.qubeId) || connection.simulated()) return { status: 404 };
+
+  return sendToSetup(connection, { link: "company_file" });
 }
 
 // What the page says when it can't, as message keys (kit/messages.js); the results carry the words.
@@ -109,7 +133,7 @@ async function deleteOnQube(connection) {
 async function connectSimulated(account, name) {
   if (process.env.NODE_ENV === "production") return { status: 404 };
 
-  const connection = await Connection.create(account, { name: connectionName(name) });
+  const connection = await Connection.create(account, { name: connectionName(name), connectionType: "simulated" });
   const made = await client().createConnection({ webhookUrl: connection.webhookUrl(), name: connection.name || undefined, type: "simulated" });
   await connection.update({ qubeId: String(made.id) });
   return { status: 303 };
@@ -135,8 +159,9 @@ function connectionName(name) {
   return text === "" ? null : text.slice(0, 255);
 }
 
-// fresh: a row this request wrote, which no earlier create can have been made for.
-async function sendToSetup(connection, { fresh = false } = {}) {
+// fresh: a row this request wrote, which no earlier create can have been made for. link: the
+// connection's link to send them to, else its onboarding.
+async function sendToSetup(connection, { fresh = false, link = "onboarding" } = {}) {
   // An earlier create that landed before its id was saved: that connection, not a second one.
   if (!fresh && blank(connection.qubeId)) await connection.adoptQubeConnection();
   let made;
@@ -147,13 +172,14 @@ async function sendToSetup(connection, { fresh = false } = {}) {
     made = await client().createConnection({
       webhookUrl: connection.webhookUrl(),
       name: connection.name || undefined,
-      type: settings().connectionType,
+      type: connection.connectionType || settings().connectionType,
     });
     await connection.update({ qubeId: String(made.id) });
   }
 
   // 303, so the browser follows the POST with a GET.
-  return { status: 303, location: made.links.onboarding };
+  const links = made && made.links ? made.links : {};
+  return { status: 303, location: links[link] || links.onboarding };
 }
 
-module.exports = { connectQuickbooks, resendOnboarding, disconnectQuickbooks, RUNS_GOING, DISCONNECT_NO_ANSWER };
+module.exports = { connectQuickbooks, resendOnboarding, switchCompanyFile, disconnectQuickbooks, RUNS_GOING, DISCONNECT_NO_ANSWER };

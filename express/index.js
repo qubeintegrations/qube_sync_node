@@ -6,7 +6,7 @@
 //   app.use(webhooks());       // before app.use(express.json()): no sign-in, no CSRF
 //   app.use(express.json());
 //   app.use(requireSignIn);    // your sign-in, and your CSRF protection
-//   app.use(connect());        // POST /quickbooks/connections, .../:id/onboarding, DELETE .../:id
+//   app.use(connect());        // POST /quickbooks/connections, .../:id/onboarding, .../:id/company_file, DELETE .../:id
 //   app.use(questions());      // POST /qube/questions/runs/:id, GET .../search, POST /qube/runs/:id/retry_start and /redeliver,
 //                              // GET /qube/assets/question.js and qubesync.css
 //   app.use(storyboard());     // GET /qube/storyboard(/:screen): every screen with sample data, in development
@@ -122,6 +122,9 @@ function webhooks(options) {
  * your sign-in and CSRF protection. QuBe Sync's setup doesn't come back to your app: it tells the
  * connection by webhook.
  *
+ * POST /quickbooks/connections/:id/company_file sends them to QuBe Sync's page for switching one of
+ * their connections to another company file (switchCompanyFile; 404 for a simulated one).
+ *
  * DELETE /quickbooks/connections/:id disconnects one of the signed-in account's connections
  * (disconnectQuickbooks), and redirects back (303), with RUNS_GOING while a run or request hasn't
  * ended. POST /quickbooks/connections/:id/disconnect does the same, for an HTML form, which can't
@@ -142,6 +145,7 @@ function connect(options) {
         name: param(req, "name"),
         another: param(req, "new") === "1",
         simulated: param(req, "simulated") === "1",
+        type: param(req, "type"),
       });
       send(req, res, result);
     })
@@ -150,6 +154,12 @@ function connect(options) {
     "/quickbooks/connections/:id/onboarding",
     handler(async (req, res) => {
       send(req, res, await kit.resendOnboarding({ request: req, id: req.params.id }));
+    })
+  );
+  router.post(
+    "/quickbooks/connections/:id/company_file",
+    handler(async (req, res) => {
+      send(req, res, await kit.switchCompanyFile({ request: req, id: req.params.id }));
     })
   );
   const disconnect = handler(async (req, res) => {

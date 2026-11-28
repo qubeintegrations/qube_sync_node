@@ -283,6 +283,55 @@ describe("express: connect", () => {
     assert.throws(() => kit.configure({ connectionType: "fast" }), /connectionType is "realtime" or "standard"/);
   });
 
+  it("takes type=standard, keeps the type on the row, sends back only a waiting row of that type, and refuses any other type with 422", async () => {
+    reset();
+    const account = tables.Account.add();
+    const waiting = await makeConnection(account, { qubeId: "q-rt", status: "pending" });
+    await waiting.update({ connectionType: "realtime" });
+    answer(onboarding("q-std"));
+    const res = await request(app(), form("/quickbooks/connections", { type: "standard" }, account));
+    assert.strictEqual(res.headers.location, "https://qubesync.com/onboard/q-std");
+    assert.strictEqual(fake.received[0].body.type, "standard");
+    const made = (await kit.Connection.ownedBy(account)).find((c) => c.qubeId === "q-std");
+    assert.strictEqual(made.connectionType, "standard");
+    fake.received = [];
+    assert.strictEqual((await request(app(), form("/quickbooks/connections", { type: "fast" }, account))).status, 422);
+    assert.strictEqual(fake.received.length, 0);
+  });
+
+  it("POST /quickbooks/connections/:id/company_file renews the links and sends them to switch the company file, else to onboarding", async () => {
+    reset();
+    const account = tables.Account.add();
+    const connection = await makeConnection(account, { qubeId: "q-1" });
+    const companyFile = "https://qubesync.com/onboarding/abc/company-file";
+    answer(data({ id: "q-1" }), data({ links: { onboarding: "https://qubesync.com/onboard/q-1", company_file: companyFile } }));
+    const res = await request(app(), form(`/quickbooks/connections/${connection.id}/company_file`, {}, account));
+    assert.deepStrictEqual([res.status, res.headers.location], [303, companyFile]);
+    assert.deepStrictEqual(fake.received.map((r) => [r.method, r.path]), [
+      ["PUT", "/api/v2/connections/q-1"],
+      ["POST", "/api/v2/connections/q-1/onboarding-url"],
+    ]);
+    answer(data({ id: "q-1" }), data({ links: { onboarding: "https://qubesync.com/onboard/q-1", company_file: null } }));
+    const fallback = await request(app(), form(`/quickbooks/connections/${connection.id}/company_file`, {}, account));
+    assert.strictEqual(fallback.headers.location, "https://qubesync.com/onboard/q-1");
+  });
+
+  it("answers 404 for switching a simulated connection, one QuBe Sync never answered, or another account's; 401 signed out", async () => {
+    reset();
+    const account = tables.Account.add();
+    const simulated = await makeConnection(account, { qubeId: "q-sim" });
+    await simulated.update({ connectionType: "simulated" });
+    const lost = await makeConnection(account, { qubeId: null, status: "pending" });
+    const mine = await makeConnection(account, { qubeId: "q-1" });
+    const other = tables.Account.add();
+    for (const [id, who] of [[simulated.id, account], [lost.id, account], [mine.id, other], ["nope", account]]) {
+      assert.strictEqual((await request(app(), form(`/quickbooks/connections/${id}/company_file`, {}, who))).status, 404, String(id));
+    }
+    assert.strictEqual(fake.received.length, 0);
+    const res = await request(app(), form(`/quickbooks/connections/${mine.id}/company_file`, {}, null));
+    assert.strictEqual(res.status, 401);
+  });
+
   it("with simulated=1 makes a simulated connection on a new row and goes back to the page, even with one waiting", async () => {
     reset();
     const account = tables.Account.add();

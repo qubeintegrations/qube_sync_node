@@ -372,6 +372,7 @@ class RunStatusView {
     const on = connection || (run && run.connection) || null;
     const stall = sync.status === "sending" ? RunStatusView.stallOf(on) : null;
     const stuck = run && !stall ? run.looksStuck(now) : false;
+    const headline = run && run.ended() && !reason && text(run.headline).trim() !== "" ? text(run.headline).trim() : null;
     return new RunStatusView({
       status: sync.status,
       state,
@@ -383,6 +384,8 @@ class RunStatusView {
       redeliverUrl: stuck ? urls.redeliver(run) : null,
       error,
       stall,
+      headline,
+      withErrors: run ? run.withErrors() : false,
       messages,
     });
   }
@@ -394,8 +397,8 @@ class RunStatusView {
     return reason === "" ? "other" : reason;
   }
 
-  constructor({ status, state = null, summary = null, reason = null, detail = null, quietText = null, retryUrl = null, redeliverUrl = null, error = null, stall = null, messages }) {
-    Object.assign(this, { status: String(status), state, summary, reason, detail, quietText, retryUrl, redeliverUrl, error: error || null, stall });
+  constructor({ status, state = null, summary = null, reason = null, detail = null, quietText = null, retryUrl = null, redeliverUrl = null, error = null, stall = null, headline = null, withErrors = false, messages }) {
+    Object.assign(this, { status: String(status), state, summary, reason, detail, quietText, retryUrl, redeliverUrl, error: error || null, stall, headline, withErrors: Boolean(withErrors) });
     this.stallText = stall ? t(`status.stalled.${STALL_REASONS.includes(stall) ? stall : "other"}`, null, messages) : null;
   }
 
@@ -406,7 +409,9 @@ class RunStatusView {
 
   /** qube-run-status qube-sync-<status> qube-run-<state>, and qube-connection-stalled while stalled. */
   get cssClass() {
-    return ["qube-run-status", `qube-sync-${this.status}`, this.state && `qube-run-${this.state}`, this.stall && "qube-connection-stalled"].filter(Boolean).join(" ");
+    return ["qube-run-status", `qube-sync-${this.status}`, this.state && `qube-run-${this.state}`, this.stall && "qube-connection-stalled", this.withErrors && "qube-run-with-errors"]
+      .filter(Boolean)
+      .join(" ");
   }
 }
 

@@ -18,6 +18,7 @@ const { SyncStatus } = require("./sync-status");
 const { Operation } = require("./operation");
 const { ConnectionEvents } = require("./connection-events");
 const { PlainRequest } = require("./request");
+const { LinkCheck } = require("./link-check");
 const { pruneRuns } = require("./prune");
 const job = require("./job");
 const onboarding = require("./onboarding");
@@ -43,6 +44,8 @@ module.exports = {
   NotConfigured: errors.NotConfigured,
   UnknownOperation: errors.UnknownOperation,
   NotReady: errors.NotReady,
+  LinkBeingChecked: errors.LinkBeingChecked,
+  LinkNeedsReview: errors.LinkNeedsReview,
   NotConnected: errors.NotConnected,
   MissingReference: errors.MissingReference,
   StoreConflict: errors.StoreConflict,
@@ -52,6 +55,7 @@ module.exports = {
   memoryStore,
   STORE_METHODS: store.STORE_METHODS,
   STORE_COLUMNS: store.STORE_COLUMNS,
+  LINK_STATES: store.LINK_STATES,
   SCHEMA_PATH: path.join(__dirname, "schema.sql"),
   familyFor: store.familyFor,
   // The API
@@ -67,6 +71,7 @@ module.exports = {
   Operation,
   ConnectionEvents,
   PlainRequest,
+  LinkCheck,
   // Pruning
   pruneRuns,
   // The webhook endpoint and the job
@@ -79,6 +84,7 @@ module.exports = {
   // Onboarding
   connectQuickbooks: onboarding.connectQuickbooks,
   resendOnboarding: onboarding.resendOnboarding,
+  switchCompanyFile: onboarding.switchCompanyFile,
   disconnectQuickbooks: onboarding.disconnectQuickbooks,
   RUNS_GOING: onboarding.RUNS_GOING,
   DISCONNECT_NO_ANSWER: onboarding.DISCONNECT_NO_ANSWER,
@@ -98,6 +104,7 @@ module.exports = {
   // HTML
   renderQuestion: render.renderQuestion,
   renderRunStatus: render.renderRunStatus,
+  renderManageConnection: render.renderManageConnection,
   renderAssets: render.renderAssets,
   escapeHtml: render.escapeHtml,
   QUESTION_SCRIPT_PATH: render.QUESTION_SCRIPT_PATH,

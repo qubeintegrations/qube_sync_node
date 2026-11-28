@@ -7,10 +7,10 @@
 // would hand it. Everything is lost when the process ends: never use it in production.
 
 const { StoreConflict } = require("./errors");
-const { JSON_COLUMNS } = require("./store");
+const { JSON_COLUMNS, inLinkState } = require("./store");
 
 const TABLES = ["connections", "runs", "notifications", "quickbooksRecords", "syncMarks", "requests", "requestDeliveries"];
-const DATE_COLUMNS = ["createdAt", "updatedAt", "endedAt", "startedAt"];
+const DATE_COLUMNS = ["createdAt", "updatedAt", "endedAt", "startedAt", "staleSince", "missingSince", "reviewSince", "companyFileChangedAt"];
 // Tables whose rows have no updatedAt.
 const INSERT_ONLY = ["notifications", "requestDeliveries"];
 
@@ -233,6 +233,7 @@ class MemoryStore {
 
   async createConnection(fields) {
     const { ownerType, ownerId, qubeId = null, name = null, status = "pending", stallReason = null, revision = null } = fields;
+    const { connectionType = null, companyFileChangedAt = null, companyFileRevision = null } = fields;
     return this.#insert("connections", {
       ownerType: text(ownerType),
       ownerId: text(ownerId),
@@ -241,6 +242,9 @@ class MemoryStore {
       status,
       stallReason,
       revision,
+      connectionType,
+      companyFileChangedAt,
+      companyFileRevision,
     });
   }
 
@@ -282,6 +286,7 @@ class MemoryStore {
       links: null,
       runUrl: null,
       cancelUrl: null,
+      headline: null,
       ...rest,
     });
   }
@@ -319,18 +324,32 @@ class MemoryStore {
   // -------------------------------------------------------------------------
   // QuickBooks records
 
+  // where.state, when given, is one of LINK_STATES (kit/store.js).
   async findQuickbooksRecords(where, options) {
     const { limit } = options || {};
-    const keys = ["connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
-    const rows = [...this.#table("quickbooksRecords").values()]
-      .filter((row) => keys.every((key) => same(row[key], where[key])))
+    const rows = this.#matching(where)
       .sort((a, b) => a.id - b.id)
       .map(loaded);
     return limit === undefined ? rows : rows.slice(0, limit);
   }
 
+  #matching(where) {
+    const keys = ["connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
+    return [...this.#table("quickbooksRecords").values()].filter(
+      (row) => keys.every((key) => same(row[key], where[key])) && (where.state === undefined || inLinkState(loaded(row), where.state))
+    );
+  }
+
+  // Writes changes to every row where matches (as findQuickbooksRecords takes it): how many.
+  async updateQuickbooksRecords(where, changes) {
+    const rows = this.#matching(where);
+    for (const row of rows) this.#update("quickbooksRecords", row.id, changes);
+    return rows.length;
+  }
+
   async createQuickbooksRecord(fields) {
     const { connectionId, kind, list, qbId, editSequence = null, name = null, recordType = null, recordId = null } = fields;
+    const { staleSince = null, missingSince = null, reviewSince = null, reviewName = null } = fields;
     return this.#insert("quickbooksRecords", {
       connectionId,
       kind,
@@ -340,6 +359,10 @@ class MemoryStore {
       name,
       recordType: text(recordType),
       recordId: text(recordId),
+      staleSince,
+      missingSince,
+      reviewSince,
+      reviewName,
     });
   }
 
@@ -411,6 +434,13 @@ class MemoryStore {
   async getSyncMark(connectionId, workflow) {
     const [row] = this.#rows("syncMarks", (o) => same(o.connectionId, connectionId) && o.workflow === String(workflow));
     return loaded(row || null);
+  }
+
+  // Every mark of the connection (a company file change): how many.
+  async deleteSyncMarks(connectionId) {
+    const rows = this.#rows("syncMarks", (o) => same(o.connectionId, connectionId));
+    for (const row of rows) this.#remove("syncMarks", row.id);
+    return rows.length;
   }
 
   // Never moves it back.

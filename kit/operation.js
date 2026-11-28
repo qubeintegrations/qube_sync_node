@@ -3,6 +3,7 @@
 const { randomUUID } = require("crypto");
 
 const { client, isRefused } = require("./client");
+const { t } = require("./messages");
 const { APIError } = require("../client");
 const { NotConnected, RealtimeRequired } = require("./errors");
 const { withoutNils } = require("./mapping");
@@ -11,7 +12,7 @@ const { settings } = require("./settings");
 
 // The run fields the job writes once an event is applied: the run as of that event, and whatever
 // a handler changed on this.run.
-const RUN_EVENT_FIELDS = Object.freeze(["state", "outcome", "error", "cancelReason", "endedAt", "question", "links", "revision"]);
+const RUN_EVENT_FIELDS = Object.freeze(["state", "outcome", "error", "cancelReason", "endedAt", "question", "links", "revision", "headline", "cancelUrl"]);
 
 // One way your app starts a workflow, and what it does with that run's webhooks: subclass it once
 // per operation, in your app's quickbooks-desktop/, and list it in the operations setting by its
@@ -53,6 +54,9 @@ class Operation {
     }
 
     const on = connection instanceof Connection ? connection : new Connection(connection);
+    // Known to be standard (connectionType): nothing is written or sent.
+    if (on.standard()) throw new RealtimeRequired(t("status.realtime_required"));
+    await on.waitForLinkCheck(record, this.name);
     const { row, reused, inputError } = await Operation.#claimRun.call(this, record, on);
     if (inputError) throw inputError;
 
@@ -122,7 +126,7 @@ class Operation {
         webhookUrl: run.webhookUrl(),
       });
     } catch (err) {
-      if (Operation.#refused(err)) await Operation.#markFailed(run);
+      if (Operation.#refused(err)) await Operation.#markFailed(run, err);
       if (err instanceof APIError && err.code === "realtime_required") throw Operation.#realtimeRequired(err);
       throw err;
     }
@@ -143,8 +147,10 @@ class Operation {
     );
   }
 
-  static async #markFailed(run) {
-    await run.update({ state: "failed" });
+  // Why it was refused, kept on the run: a sentence from the answer's body, and its status.
+  static async #markFailed(run, err) {
+    const refusal = { code: "refused", message: refusalMessage(err), detail: `QuBe Sync refused the start (${err.status}).` };
+    await run.update({ state: "failed", error: refusal });
   }
 
   // The run's id, links and state from QuBe Sync's answer. Its webhooks may have come first, so
@@ -152,7 +158,8 @@ class Operation {
   static async #recordStart(run, started) {
     const links = started.links !== null && typeof started.links === "object" ? started.links : {};
     const row = await run.store.withRunLock(run.id, (tx, locked) => {
-      const changes = { qubeRunId: started.id === undefined ? null : started.id, runUrl: links.run || null, cancelUrl: links.cancel || null };
+      // A WorkflowRun's link is self; a webhook's, run.
+      const changes = { qubeRunId: started.id === undefined ? null : started.id, runUrl: links.self || links.run || null, cancelUrl: links.cancel || null };
       if (locked.state === "starting" && started.state) changes.state = started.state;
       return tx.updateRun(run.id, changes);
     });
@@ -281,31 +288,22 @@ class Operation {
     return { full_name: name };
   }
 
-  // Links each QuickBooks record an ending carries (event.output.references, keyed by the input's
-  // path: "customer_ref", "invoice_line_add.0.item_ref") to the record of yours your function
-  // returns for it, on this run's connection, so the next run refers to it by id. The function
-  // gets the path and the entry (kind, outcome and record: the record's own list as "type", with
-  // list_id, edit_sequence and full_name) and returns your record, or null to skip it. An entry
-  // with no record (not found, or not reached before a cancel) is skipped. Works on an added
-  // ending and on a cancelled one, which can carry some. Resolves to the rows linked.
+  // Links each QuickBooks record a run reports to the record of yours your function returns for it,
+  // on this run's connection, so the next run refers to it by id. Two shapes carry them
+  // (add_transaction's): a "records" notification (data.records, each with paths, action, kind,
+  // sent and record) and an ending's output.refs ({ path: { list_id, type } }). The function gets
+  // the path ("customer_ref", "invoice_line_add.0.item_ref") and an entry (list_id, type, and from
+  // a notification kind, action, full_name, edit_sequence, sent) and returns your record, or null
+  // to skip it. Resolves to the rows linked.
   //   await this.linkReferences(event, (path, entry) => (path === "customer_ref" ? this.record.customer : null));
   async linkReferences(event, recordFor) {
-    const output = event.output !== undefined ? event.output : event.body && event.body.output;
-    const references = isObject(output) ? output.references : null;
-    if (!isObject(references)) return [];
-
     const linked = [];
-    for (const [path, entry] of Object.entries(references)) {
-      if (!isObject(entry) || !isObject(entry.record)) continue;
-
-      const found = entry.record;
-      if (blank(found.list_id)) continue;
-
+    for (const [path, entry] of linkable(event)) {
       const appRecord = await recordFor(path, entry);
       if (appRecord === null || appRecord === undefined) continue;
 
-      const kind = blank(found.type) ? entry.kind : found.type;
-      linked.push(await this.connection.link(appRecord, { kind, qbId: found.list_id, editSequence: found.edit_sequence, name: found.full_name }));
+      const kind = blank(entry.type) ? entry.kind : entry.type;
+      linked.push(await this.connection.link(appRecord, { kind, qbId: entry.list_id, editSequence: entry.edit_sequence, name: entry.full_name }));
     }
     return linked;
   }
@@ -367,8 +365,10 @@ class Operation {
     // whatever the handler does: state, outcome, and a failure's error or a cancel's reason.
     run.state = event.runState || this.#runStateFor(event);
     run.outcome = event.outcome;
+    if (typeof event.headline === "string") run.headline = event.headline;
     if (Operation.#ended(event)) {
       run.endedAt = run.endedAt || new Date();
+      run.cancelUrl = null; // links.cancel works only until the run ends
       if (event.event === "workflow_run.failed") run.error = rawError(event);
       if (event.event === "workflow_run.cancelled") run.cancelReason = event.cancelReason;
     }
@@ -441,6 +441,58 @@ function isObject(value) {
 function rawError(event) {
   const error = event.body && event.body.error;
   return error === undefined ? null : error;
+}
+
+// The [path, entry] pairs linkReferences links, from a "records" notification or an ending.
+function linkable(event) {
+  const body = (event && event.body) || {};
+  const data = event.data !== undefined ? event.data : body.data;
+  const name = event.name !== undefined ? event.name : body.name;
+  if (name === "records" && isObject(data) && Array.isArray(data.records)) return linkableRecords(data.records);
+
+  const output = event.output !== undefined ? event.output : body.output;
+  const refs = isObject(output) ? output.refs : null;
+  if (!isObject(refs)) return [];
+  return Object.entries(refs)
+    .filter(([, entry]) => isObject(entry) && !blank(entry.list_id))
+    .map(([path, entry]) => [path, { list_id: entry.list_id, type: entry.type === undefined ? null : entry.type }]);
+}
+
+function linkableRecords(records) {
+  const pairs = [];
+  for (const entry of records) {
+    const found = isObject(entry) ? entry.record : null;
+    if (!isObject(found) || blank(found.list_id)) continue;
+    const shown = {};
+    for (const key of ["list_id", "type", "full_name", "edit_sequence"]) if (key in found) shown[key] = found[key];
+    for (const key of ["kind", "action", "sent"]) if (key in entry) shown[key] = entry[key];
+    for (const path of [].concat(entry.paths === undefined || entry.paths === null ? [] : entry.paths)) pairs.push([String(path), shown]);
+  }
+  return pairs;
+}
+
+// A sentence from a refusal's body: { errors: a sentence, { code, detail }, { field: [messages] } or
+// [{ path, message }] }, or { error: a sentence }.
+function refusalMessage(err) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(err.body || ""));
+  } catch (_error) {
+    parsed = null;
+  }
+  if (!isObject(parsed)) return t("status.not_started");
+  const text = refusalText("errors" in parsed ? parsed.errors : parsed.error);
+  return typeof text === "string" && text.trim() !== "" ? text.trim() : t("status.not_started");
+}
+
+function refusalText(errors) {
+  if (typeof errors === "string") return errors;
+  if (Array.isArray(errors)) return errors.map((e) => (isObject(e) ? [e.path, e.message].filter((v) => v !== undefined && v !== null).join(": ") : String(e))).join("; ");
+  if (!isObject(errors)) return null;
+  if (typeof errors.detail === "string") return errors.detail;
+  return Object.entries(errors)
+    .map(([field, messages]) => `${field.replace(/_/g, " ")} ${[].concat(messages).join(", ")}`)
+    .join("; ");
 }
 
 // A value as JSON reads it back (undefined as null).

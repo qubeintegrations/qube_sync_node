@@ -10,6 +10,8 @@ const MESSAGES = deepFreeze({
     added: "Added to QuickBooks",
     done: "Done",
     done_with: "Done: %{outcome}",
+    done_with_errors: "Done, but some didn't go through",
+    realtime_required: "This company file's connection needs an upgrade to realtime before this can sync.",
     failed: "Couldn't sync",
     not_started: "it couldn't be sent",
     cancelled: "Cancelled",
@@ -28,6 +30,10 @@ const MESSAGES = deepFreeze({
       quickbooks_unavailable: "The Web Connector is checking in but can't open QuickBooks. Open the company file in QuickBooks on that computer.",
       other: "Syncing with QuickBooks has stopped for now. Check the computer with QuickBooks and its Web Connector.",
     },
+  },
+  connection: {
+    set_up_again: "Set up QuickBooks again",
+    use_different_company_file: "Use a different company file",
   },
   errors: {
     not_starting: "This was already sent, so there's nothing to try again.",

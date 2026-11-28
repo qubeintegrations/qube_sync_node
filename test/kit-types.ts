@@ -11,6 +11,11 @@ import {
   PlainRequest,
   QueuedRequest,
   RealtimeRequired,
+  LinkBeingChecked,
+  LinkNeedsReview,
+  LinkCheck,
+  switchCompanyFile,
+  renderManageConnection,
   Run,
   StoreConflict,
   SyncStatus,
@@ -43,6 +48,8 @@ import type {
   QueuedRequestRow,
   RequestEvent,
   QuickbooksRecordRow,
+  LinksChecked,
+  LinkState,
   RunRow,
   SyncStatusName,
   Settings,
@@ -134,10 +141,42 @@ class QuickbooksConnectionEvents extends ConnectionEvents {
     if (this.connection.notCheckingIn()) console.log("turn the QuickBooks computer on");
   }
 
+  async companyFileChanged(event: ConnectionEvent) {
+    const changed: boolean = event.companyFileChanged;
+    const at: Date | null = this.connection.companyFileChangedAt;
+    console.log(changed, at, this.connection.status);
+  }
+
+  async linksChecked({ kind, review, staleLeft }: LinksChecked) {
+    for (const { link, oldName, newName } of review) console.log(kind, link.qbId, oldName, newName, link.reviewName);
+    if (staleLeft === 0) console.log("every link checked");
+  }
+
   async disconnected() {
     await this.store.getConnection(this.connection.id);
   }
 }
+
+async function companyFile(connection: Connection, invoice: Invoice): Promise<string> {
+  const stale: QuickbooksRecordRow[] = await connection.staleLinks({ kind: "customer" });
+  const [first] = await connection.reviewLinks();
+  if (first) await connection.confirmLink(first);
+  const missing = await connection.missingLinks();
+  const waiting: boolean = (await connection.checkingLink(invoice)) || (await connection.linkUnderReview(invoice));
+  try {
+    await connection.waitForLinkCheck(invoice, "the invoice");
+  } catch (err) {
+    if (err instanceof LinkBeingChecked || err instanceof LinkNeedsReview) console.log(err.message);
+  }
+  const checks: QueuedRequest[] = await connection.checkStaleLinks();
+  const id: "list_id" | "txn_id" | null = LinkCheck.idParam("invoice");
+  const state: LinkState = "stale";
+  const switched = await switchCompanyFile({ request: null, id: connection.id });
+  const type: string | null = await connection.refreshType();
+  const html: string = renderManageConnection(connection, { csrfToken: "x", mount: "/app" });
+  return [stale.length, missing.length, waiting, checks.length, id, state, switched.status, type, connection.setUp(), connection.companyFileSwitchable(), html].join("");
+}
+void companyFile;
 
 // quickbooks-desktop/config.ts
 declare const queue: { add(name: string, data: QubeDelivery): Promise<unknown> };

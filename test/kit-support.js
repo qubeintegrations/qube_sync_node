@@ -215,6 +215,21 @@ class Events extends kit.ConnectionEvents {
     const owner = await this.owner();
     calls.push(["resumed", this.connection.id, owner.id, this.connection.stallReason]);
   }
+  async companyFileChanged() {
+    const owner = await this.owner();
+    calls.push(["companyFileChanged", this.connection.id, owner.id, this.connection.status]);
+  }
+  async linksChecked({ kind, found, relinked, review, missing, staleLeft }) {
+    calls.push([
+      "linksChecked",
+      kind,
+      found,
+      relinked.map((link) => link.qbId),
+      review.map((r) => [r.record && r.record.id, r.oldName, r.newName]),
+      missing.map((link) => link.recordId),
+      staleLeft,
+    ]);
+  }
 }
 
 // A fresh slate: settings, a new memory store, the app's tables, calls, the fake's queue and logs.

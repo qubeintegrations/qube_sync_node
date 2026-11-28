@@ -34,6 +34,8 @@ class PlainRequest {
     }
 
     const on = connection instanceof Connection ? connection : new Connection(connection);
+    // A LinkCheck's record is the connection, which has no links of its own.
+    if (!(record instanceof Connection)) await on.waitForLinkCheck(record, this.name);
     const { row, reused, paramsError } = await PlainRequest.#claim.call(this, record, on);
     if (paramsError) throw paramsError;
 

@@ -269,7 +269,7 @@ const PIECES = {
     if (status.visible) {
       const at = attrs({ class: ctx.classes("status", status.cssClass), "data-qube-sync-status": status.status, "data-qube-stall": status.stall });
       html.push(`<div${at}>`, ctx.render("run_status/summary", status));
-      if (status.reason || status.detail) html.push(ctx.render("run_status/detail", status));
+      if (status.reason || status.detail || status.headline) html.push(ctx.render("run_status/detail", status));
       if (status.stall) html.push(ctx.render("run_status/stall", status));
       if (status.redeliverUrl) html.push(ctx.render("run_status/redeliver", status));
       if (status.retryUrl) html.push(ctx.render("run_status/retry", status));
@@ -282,9 +282,10 @@ const PIECES = {
     return `<p class="${ctx.escape(ctx.classes("summary", "qube-run-summary"))}">${ctx.escape(status.summary)}</p>`;
   },
 
-  // Why it failed or was cancelled (reason), then what to do about it (detail).
+  // What an ended run did (headline, QuBe Sync's sentence), why it failed or was cancelled (reason), then what to do about it (detail).
   "run_status/detail"(status, ctx) {
     const html = [];
+    if (status.headline) html.push(`<p class="${ctx.escape(ctx.classes("reason", "qube-run-headline"))}">${ctx.escape(status.headline)}</p>`);
     if (status.reason) html.push(`<p class="${ctx.escape(ctx.classes("reason", "qube-run-reason"))}">${ctx.escape(status.reason)}</p>`);
     if (status.detail) html.push(`<p class="${ctx.escape(ctx.classes("detail", "qube-run-error-detail"))}">${ctx.escape(status.detail)}</p>`);
     return lines(html);

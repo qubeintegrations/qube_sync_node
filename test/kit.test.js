@@ -495,6 +495,29 @@ describe("kit: a connection's events", () => {
 });
 
 describe("kit: a run's events", () => {
+  it("keeps each event's headline, clears cancelUrl once the run ends, and shows an ended run's headline in its status", async () => {
+    reset();
+    const { run } = await fixtures();
+    await run.update({ cancelUrl: "https://qubesync.com/cancel" });
+    let after = await runEvent(run, "workflow_run.awaiting_input", { revision: 2 });
+    assert.strictEqual(after.headline, "QuickBooks has no customer named exactly “Riverbend”.");
+    assert.strictEqual(after.cancelUrl, "https://qubesync.com/cancel");
+    after = await runEvent(run, "workflow_run.completed", { revision: 4 });
+    assert.deepStrictEqual([after.headline, after.cancelUrl], ["ensure_customer ended: used existing.", null]);
+    const html = kit.renderRunStatus(after);
+    assert.ok(html.includes(`<p class="qube-run-headline">ensure_customer ended: used existing.</p>`));
+  });
+
+  it("reads an outcome with errors as done with errors", async () => {
+    reset();
+    const { run } = await fixtures();
+    const after = await runEvent(run, "workflow_run.completed", { revision: 4, outcome: "pushed_with_errors" });
+    assert.strictEqual(after.withErrors(), true);
+    assert.strictEqual(after.summaryText(), "Done, but some didn't go through");
+    assert.ok(kit.renderRunStatus(after).includes("qube-run-with-errors"));
+  });
+
+
   it("hands a completed run to ended with the record, the run and its connection, and keeps the ending on the run", async () => {
     reset();
     const { connection, invoice, run } = await fixtures();
@@ -806,7 +829,9 @@ describe("kit: Operation.start", () => {
     await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.APIError && err.status === 422);
     const run = await kit.Run.latestFor(invoice, "create_invoice");
     assert.strictEqual(run.state, "failed");
-    assert.deepStrictEqual([run.summaryText(), run.reasonText()], ["Couldn't sync", "It couldn't be sent."]);
+    assert.deepStrictEqual([run.summaryText(), run.reasonText()], ["Couldn't sync", "Code invalid_input; message bad."]);
+    assert.deepStrictEqual(run.error, { code: "refused", message: "code invalid_input; message bad", detail: "QuBe Sync refused the start (422)." });
+    assert.strictEqual(run.errorDetail(), "QuBe Sync refused the start (422).");
   });
 
   it("throws RealtimeRequired, with QuBe Sync's detail, and marks the run failed, when the connection is standard", async () => {
@@ -816,6 +841,15 @@ describe("kit: Operation.start", () => {
     answer(apiError(422, { code: "realtime_required", detail }));
     await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.RealtimeRequired && err.message === detail);
     assert.strictEqual((await kit.Run.latestFor(invoice, "create_invoice")).state, "failed");
+  });
+
+  it("throws RealtimeRequired before writing or sending anything when the connection is known to be standard", async () => {
+    reset();
+    const { connection, invoice } = await unsent();
+    await connection.update({ connectionType: "standard" });
+    await assert.rejects(CreateInvoice.start(invoice, connection), (err) => err instanceof kit.RealtimeRequired && /upgrade to realtime/.test(err.message));
+    assert.strictEqual(await kit.Run.latestFor(invoice, "create_invoice"), null);
+    assert.strictEqual(fake.received.length, 0);
   });
 
   it("marks the run failed when its input throws, before anything is sent", async () => {
@@ -1099,34 +1133,53 @@ describe("kit: Operation helpers", () => {
     assert.deepStrictEqual(await operation.quickbooksRef(customer, { kind: "customer", name: "Riverbend Electric" }), { list_id: "Q1" });
   });
 
-  it("linkReferences links each reference's record to the app record returned, by the record's own type, and skips the rest", async () => {
+  it("linkReferences links each record a records notification reports, by its paths and the record's own type, and skips the rest", async () => {
     reset();
     const { invoice, run } = await fixtures();
     const customer = tables.Customer.add();
     const item = tables.Customer.add();
     const event = {
       body: {},
-      output: {
-        references: {
-          customer_ref: { kind: "customer", outcome: "found", record: { type: "customer", list_id: "C1", edit_sequence: "5", full_name: "Riverbend" } },
-          "invoice_line_add.0.item_ref": { kind: "item", outcome: "found", record: { type: "item_service", list_id: "I1", full_name: "Labor" } },
-          "invoice_line_add.1.item_ref": { kind: "item", outcome: "not_found", record: null },
-          skipped_ref: { kind: "item", record: { type: "item_service", list_id: "I2" } },
-        },
+      name: "records",
+      data: {
+        records: [
+          { paths: ["customer_ref"], action: "found", kind: "customer", sent: false, record: { type: "customer", list_id: "C1", edit_sequence: "5", full_name: "Riverbend" } },
+          { paths: ["invoice_line_add.0.item_ref", "invoice_line_add.2.item_ref"], action: "added", kind: "item", sent: true, record: { type: "item_service", list_id: "I1", full_name: "Labor" } },
+          { paths: ["invoice_line_add.1.item_ref"], action: "missing", kind: "item", record: null },
+          { paths: ["skipped_ref"], kind: "item", record: { type: "item_service", list_id: "I2" } },
+        ],
       },
     };
     const operation = new CreateInvoice(invoice, run);
     const seen = [];
     const linked = await operation.linkReferences(event, (path, entry) => {
-      seen.push([path, entry.kind]);
+      seen.push([path, entry]);
       if (path === "customer_ref") return customer;
       if (path === "invoice_line_add.0.item_ref") return item;
       return null;
     });
-    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId]), [["customer", "C1"], ["item_service", "I1"]]);
-    assert.deepStrictEqual(seen.map((s) => s[0]), ["customer_ref", "invoice_line_add.0.item_ref", "skipped_ref"]);
+    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId, row.editSequence, row.name]), [["customer", "C1", "5", "Riverbend"], ["item_service", "I1", null, "Labor"]]);
+    assert.deepStrictEqual(seen.map((s) => s[0]), ["customer_ref", "invoice_line_add.0.item_ref", "invoice_line_add.2.item_ref", "skipped_ref"]);
+    assert.deepStrictEqual(seen[1][1], { list_id: "I1", type: "item_service", full_name: "Labor", kind: "item", action: "added", sent: true });
     assert.strictEqual(await run.connection.qbIdFor(item, { kind: "item" }), "I1");
     assert.deepStrictEqual(await operation.linkReferences({ output: null }, () => customer), []);
+  });
+
+  it("linkReferences links an ending's output.refs, and no longer reads output.references", async () => {
+    reset();
+    const { invoice, run } = await fixtures();
+    const customer = tables.Customer.add();
+    const operation = new CreateInvoice(invoice, run);
+    const refs = { body: {}, output: { refs: { customer_ref: { list_id: "C9", type: "customer" }, "lines.0.item_ref": { list_id: null, type: "item_service" } } } };
+    const seen = [];
+    const linked = await operation.linkReferences(refs, (path, entry) => {
+      seen.push([path, entry]);
+      return customer;
+    });
+    assert.deepStrictEqual(seen, [["customer_ref", { list_id: "C9", type: "customer" }]]);
+    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId]), [["customer", "C9"]]);
+    const old = { body: {}, output: { references: { customer_ref: { kind: "customer", record: { type: "customer", list_id: "C1" } } } } };
+    assert.deepStrictEqual(await operation.linkReferences(old, () => customer), []);
   });
 
   it("withoutNils drops null values at every depth, for a mapped operation's input", () => {
@@ -1498,19 +1551,19 @@ describe("kit: sync status", () => {
     const id = connection.id;
     assert.strictEqual(
       connection.inQuickbooksSql("invoices", { recordType: "Invoice" }),
-      `EXISTS (SELECT 1 FROM qube_quickbooks_records WHERE qube_quickbooks_records.connection_id = ${id} AND qube_quickbooks_records.record_type = 'Invoice' AND qube_quickbooks_records.record_id = CAST(invoices.id AS VARCHAR(255)))`
+      `EXISTS (SELECT 1 FROM qube_quickbooks_records WHERE qube_quickbooks_records.connection_id = ${id} AND qube_quickbooks_records.record_type = 'Invoice' AND qube_quickbooks_records.record_id = CAST(invoices.id AS VARCHAR(255)) AND qube_quickbooks_records.stale_since IS NULL AND qube_quickbooks_records.missing_since IS NULL AND qube_quickbooks_records.review_since IS NULL)`
     );
     assert.ok(connection.notInQuickbooksSql("i", { recordType: "Invoice", primaryKey: "uuid" }).startsWith("NOT EXISTS (SELECT 1 FROM qube_quickbooks_records WHERE"));
-    assert.ok(connection.notInQuickbooksSql("i", { recordType: "Invoice", primaryKey: "uuid" }).endsWith("= CAST(i.uuid AS VARCHAR(255)))"));
+    assert.ok(connection.notInQuickbooksSql("i", { recordType: "Invoice", primaryKey: "uuid" }).endsWith("= CAST(i.uuid AS VARCHAR(255)) AND qube_quickbooks_records.stale_since IS NULL AND qube_quickbooks_records.missing_since IS NULL AND qube_quickbooks_records.review_since IS NULL)"));
     assert.strictEqual(
       connection.needingAnswerSql("app.invoices", { recordType: "Invoice", operation: "create_invoice", dialect: "sqlite" }),
       `EXISTS (SELECT 1 FROM qube_runs WHERE qube_runs.connection_id = ${id} AND qube_runs.record_type = 'Invoice' AND qube_runs.record_id = CAST(app.invoices.id AS VARCHAR(255)) AND qube_runs.operation = 'create_invoice' AND qube_runs.state IN ('awaiting_input'))`
     );
     assert.ok(connection.sendingSql("invoices", { recordType: "Invoice", operation: "create_invoice" }).endsWith("qube_runs.state IN ('starting', 'running'))"));
-    assert.ok(connection.inQuickbooksSql("invoices", { recordType: "Invoice", dialect: "mysql" }).includes("= CAST(invoices.id AS CHAR))"));
+    assert.ok(connection.inQuickbooksSql("invoices", { recordType: "Invoice", dialect: "mysql" }).includes("= CAST(invoices.id AS CHAR) AND "));
     assert.ok(
       connection.inQuickbooksSql("invoices", { recordType: "Invoice", dialect: "mysql", collation: "utf8mb4_unicode_ci" }).includes(
-        "= CONVERT(CAST(invoices.id AS CHAR) USING utf8mb4) COLLATE utf8mb4_unicode_ci)"
+        "= CONVERT(CAST(invoices.id AS CHAR) USING utf8mb4) COLLATE utf8mb4_unicode_ci AND "
       )
     );
     for (const bad of [
