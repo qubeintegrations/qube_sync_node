@@ -203,13 +203,13 @@ describe("kit: Connection", () => {
     reset();
     const connection = await makeConnection(tables.Account.add());
     const customer = tables.Customer.add({ name: "Riverbend Electric" });
-    const row = await connection.link(customer, { kind: "customer", qbId: "80000001-1738310400", editSequence: 171, name: "Riverbend Electric" });
-    assert.deepStrictEqual([row.kind, row.list, row.qbId, row.editSequence, row.name], ["customer", "name", "80000001-1738310400", "171", "Riverbend Electric"]);
-    assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), "80000001-1738310400");
-    assert.strictEqual(await connection.findLinked("80000001-1738310400", { kind: "customer" }), customer);
+    const row = await connection.link(customer, { qbKind: "customer", qbId: "80000001-1738310400", editSequence: 171, name: "Riverbend Electric" });
+    assert.deepStrictEqual([row.qbKind, row.list, row.qbId, row.editSequence, row.name], ["customer", "name", "80000001-1738310400", "171", "Riverbend Electric"]);
+    assert.strictEqual(await connection.qbIdFor(customer, { qbKind: "customer" }), "80000001-1738310400");
+    assert.strictEqual(await connection.findLinked("80000001-1738310400", { qbKind: "customer" }), customer);
     assert.strictEqual(await connection.findLinked("80000001-1738310400"), customer);
     assert.strictEqual(await connection.findLinked("nope"), null);
-    assert.strictEqual((await connection.quickbooksRecord("80000001-1738310400", { kind: "vendor" })).kind, "customer");
+    assert.strictEqual((await connection.quickbooksRecord("80000001-1738310400", { qbKind: "vendor" })).qbKind, "customer");
   });
 
   it("moves a qbId between records, and logs it", async () => {
@@ -217,10 +217,10 @@ describe("kit: Connection", () => {
     const connection = await makeConnection(tables.Account.add());
     const first = tables.Customer.add();
     const second = tables.Customer.add();
-    await connection.link(first, { kind: "customer", qbId: "Q1" });
-    await connection.link(second, { kind: "customer", qbId: "Q1" });
-    assert.strictEqual(await connection.qbIdFor(first, { kind: "customer" }), null);
-    assert.strictEqual(await connection.findLinked("Q1", { kind: "customer" }), second);
+    await connection.link(first, { qbKind: "customer", qbId: "Q1" });
+    await connection.link(second, { qbKind: "customer", qbId: "Q1" });
+    assert.strictEqual(await connection.qbIdFor(first, { qbKind: "customer" }), null);
+    assert.strictEqual(await connection.findLinked("Q1", { qbKind: "customer" }), second);
     assert.match(loggedText(), /warn QuBe Sync: connection \d+: customer Q1 moved from Customer 1 to Customer 2/);
   });
 
@@ -229,11 +229,11 @@ describe("kit: Connection", () => {
     const connection = await makeConnection(tables.Account.add());
     const a = tables.Customer.add();
     const b = tables.Customer.add();
-    await connection.link(a, { kind: "customer", qbId: "Q1" });
-    await connection.link(a, { kind: "customer", qbId: "Q2", editSequence: "9" });
-    assert.strictEqual(await connection.qbIdFor(a, { kind: "customer" }), "Q2");
-    await connection.link(b, { kind: "customer", qbId: "Q3" });
-    await connection.link(a, { kind: "customer", qbId: "Q3" });
+    await connection.link(a, { qbKind: "customer", qbId: "Q1" });
+    await connection.link(a, { qbKind: "customer", qbId: "Q2", editSequence: "9" });
+    assert.strictEqual(await connection.qbIdFor(a, { qbKind: "customer" }), "Q2");
+    await connection.link(b, { qbKind: "customer", qbId: "Q3" });
+    await connection.link(a, { qbKind: "customer", qbId: "Q3" });
     assert.match(loggedText(), /Customer 1's customer Q2 replaced by Q3/);
     assert.strictEqual(await connection.quickbooksRecord("Q2"), null);
   });
@@ -242,26 +242,26 @@ describe("kit: Connection", () => {
     reset();
     const connection = await makeConnection(tables.Account.add());
     const customer = tables.Customer.add();
-    await connection.link(customer, { kind: "customer", qbId: "80000001-1" });
+    await connection.link(customer, { qbKind: "customer", qbId: "80000001-1" });
     assert.strictEqual(await connection.findLinked("80000001-1"), customer);
-    await connection.link(tables.Invoice.add(), { kind: "account", qbId: "80000001-1" });
-    await assert.rejects(connection.findLinked("80000001-1"), (err) => err instanceof TypeError && /linked as more than one kind \(account, customer\): pass kind/.test(err.message));
-    assert.strictEqual(await connection.findLinked("80000001-1", { kind: "vendor" }), customer);
+    await connection.link(tables.Invoice.add(), { qbKind: "account", qbId: "80000001-1" });
+    await assert.rejects(connection.findLinked("80000001-1"), (err) => err instanceof TypeError && /linked as more than one kind \(account, customer\): pass qbKind/.test(err.message));
+    assert.strictEqual(await connection.findLinked("80000001-1", { qbKind: "vendor" }), customer);
   });
 
   it("raises for qbIdFor when the family has several links and none is that kind", async () => {
     reset();
     const connection = await makeConnection(tables.Account.add());
     const item = tables.Customer.add();
-    await connection.link(item, { kind: "item_service", qbId: "I1" });
-    await connection.link(item, { kind: "item_inventory", qbId: "I2" });
-    await assert.rejects(connection.qbIdFor(item, { kind: "item" }), /linked as more than one kind \(item_inventory, item_service\)/);
+    await connection.link(item, { qbKind: "item_service", qbId: "I1" });
+    await connection.link(item, { qbKind: "item_inventory", qbId: "I2" });
+    await assert.rejects(connection.qbIdFor(item, { qbKind: "item" }), /linked as more than one kind \(item_inventory, item_service\)/);
   });
 
   it("refuses a link without a qbId", async () => {
     reset();
     const connection = await makeConnection(tables.Account.add());
-    await assert.rejects(connection.link(tables.Customer.add(), { kind: "customer", qbId: null }), /link needs a qbId/);
+    await assert.rejects(connection.link(tables.Customer.add(), { qbKind: "customer", qbId: null }), /link needs a qbId/);
   });
 
   it("tries a link once more when another worker's write clashes with it", async () => {
@@ -284,7 +284,7 @@ describe("kit: Connection", () => {
           return fn(tx);
         });
       })(store.transaction);
-    const row = await connection.link(customer, { kind: "customer", qbId: "Q1" });
+    const row = await connection.link(customer, { qbKind: "customer", qbId: "Q1" });
     assert.strictEqual(clashes, 1);
     assert.strictEqual(row.qbId, "Q1");
   });
@@ -304,10 +304,10 @@ describe("kit: Connection", () => {
     const first = await makeConnection(account, { qubeId: "q-1" });
     const second = await makeConnection(account, { qubeId: "q-2" });
     const customer = tables.Customer.add();
-    await first.link(customer, { kind: "customer", qbId: "Q1" });
-    await second.link(customer, { kind: "customer", qbId: "Q9" });
-    assert.strictEqual(await first.qbIdFor(customer, { kind: "customer" }), "Q1");
-    assert.strictEqual(await second.qbIdFor(customer, { kind: "customer" }), "Q9");
+    await first.link(customer, { qbKind: "customer", qbId: "Q1" });
+    await second.link(customer, { qbKind: "customer", qbId: "Q9" });
+    assert.strictEqual(await first.qbIdFor(customer, { qbKind: "customer" }), "Q1");
+    assert.strictEqual(await second.qbIdFor(customer, { qbKind: "customer" }), "Q9");
     const invoice = tables.Invoice.add();
     const run = await makeRun(invoice, second);
     assert.strictEqual(run.connection.qubeId, "q-2");
@@ -497,7 +497,7 @@ describe("kit: a connection's events", () => {
       connectionEvents: class extends kit.ConnectionEvents {
         async connected() {
           this.connection.name = "Renamed";
-          await this.connection.link(tables.Customer.add(), { kind: "customer", qbId: "Q1" });
+          await this.connection.link(tables.Customer.add(), { qbKind: "customer", qbId: "Q1" });
           throw new Error("handler");
         }
       },
@@ -688,7 +688,7 @@ describe("kit: a run's events", () => {
     assert.deepStrictEqual([after.revision, after.state], [0, "running"]);
     assert.strictEqual(await after.connection.quickbooksRecord("T1"), null);
     await runEvent(run, "workflow_run.completed", { revision: 4, output: { record: { txn_id: "T1", ref_number: "1001" } } });
-    assert.strictEqual((await after.connection.quickbooksRecord("T1", { kind: "invoice" })).name, "1001");
+    assert.strictEqual((await after.connection.quickbooksRecord("T1", { qbKind: "invoice" })).name, "1001");
   });
 
   it("finds the record with the findRecord setting when the operation has no findRecord", async () => {
@@ -1182,13 +1182,13 @@ describe("kit: Operation helpers", () => {
     const { invoice, run, account } = await fixtures();
     const customer = tables.Customer.add({ name: "Riverbend Electric" });
     const operation = new CreateInvoice(invoice, run);
-    assert.deepStrictEqual(await operation.quickbooksRef(customer, { kind: "customer", name: "Riverbend Electric" }), { full_name: "Riverbend Electric" });
-    assert.strictEqual(await operation.quickbooksRef(null, { kind: "customer", name: "" }), null);
+    assert.deepStrictEqual(await operation.quickbooksRef(customer, { qbKind: "customer", name: "Riverbend Electric" }), { full_name: "Riverbend Electric" });
+    assert.strictEqual(await operation.quickbooksRef(null, { qbKind: "customer", name: "" }), null);
     const elsewhere = await makeConnection(account, { qubeId: "q-other" });
-    await elsewhere.link(customer, { kind: "customer", qbId: "Q-other" });
-    assert.deepStrictEqual(await operation.quickbooksRef(customer, { kind: "customer", name: "Riverbend Electric" }), { full_name: "Riverbend Electric" });
-    await run.connection.link(customer, { kind: "customer", qbId: "Q1" });
-    assert.deepStrictEqual(await operation.quickbooksRef(customer, { kind: "customer", name: "Riverbend Electric" }), { list_id: "Q1" });
+    await elsewhere.link(customer, { qbKind: "customer", qbId: "Q-other" });
+    assert.deepStrictEqual(await operation.quickbooksRef(customer, { qbKind: "customer", name: "Riverbend Electric" }), { full_name: "Riverbend Electric" });
+    await run.connection.link(customer, { qbKind: "customer", qbId: "Q1" });
+    assert.deepStrictEqual(await operation.quickbooksRef(customer, { qbKind: "customer", name: "Riverbend Electric" }), { list_id: "Q1" });
   });
 
   it("linkReferences links each record a records notification reports, by its paths and the record's own type, and skips the rest", async () => {
@@ -1216,10 +1216,10 @@ describe("kit: Operation helpers", () => {
       if (path === "invoice_line_add.0.item_ref") return item;
       return null;
     });
-    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId, row.editSequence, row.name]), [["customer", "C1", "5", "Riverbend"], ["item_service", "I1", null, "Labor"]]);
+    assert.deepStrictEqual(linked.map((row) => [row.qbKind, row.qbId, row.editSequence, row.name]), [["customer", "C1", "5", "Riverbend"], ["item_service", "I1", null, "Labor"]]);
     assert.deepStrictEqual(seen.map((s) => s[0]), ["customer_ref", "invoice_line_add.0.item_ref", "invoice_line_add.2.item_ref", "skipped_ref"]);
     assert.deepStrictEqual(seen[1][1], { list_id: "I1", type: "item_service", full_name: "Labor", kind: "item", action: "added", sent: true });
-    assert.strictEqual(await run.connection.qbIdFor(item, { kind: "item" }), "I1");
+    assert.strictEqual(await run.connection.qbIdFor(item, { qbKind: "item" }), "I1");
     assert.deepStrictEqual(await operation.linkReferences({ output: null }, () => customer), []);
   });
 
@@ -1235,7 +1235,7 @@ describe("kit: Operation helpers", () => {
       return customer;
     });
     assert.deepStrictEqual(seen, [["customer_ref", { list_id: "C9", type: "customer" }]]);
-    assert.deepStrictEqual(linked.map((row) => [row.kind, row.qbId]), [["customer", "C9"]]);
+    assert.deepStrictEqual(linked.map((row) => [row.qbKind, row.qbId]), [["customer", "C9"]]);
     const old = { body: {}, output: { references: { customer_ref: { kind: "customer", record: { type: "customer", list_id: "C1" } } } } };
     assert.deepStrictEqual(await operation.linkReferences(old, () => customer), []);
   });
@@ -1473,7 +1473,7 @@ describe("kit: renderQuestion and renderRunStatus", () => {
     const { connection, invoice, run } = await fixtures();
     assert.strictEqual(kit.renderRunStatus(await connection.syncStatus(tables.Invoice.add(), "create_invoice")), "");
     await run.update({ state: "completed", outcome: "added", endedAt: new Date() });
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     const html = kit.renderRunStatus(await connection.syncStatus(invoice, "create_invoice"));
     assert.ok(html.startsWith(`<div class="qube-run-status qube-sync-in_quickbooks qube-run-completed" data-qube-sync-status="in_quickbooks">`));
     assert.ok(html.includes(`<p class="qube-run-summary">Added to QuickBooks</p>`));
@@ -1586,7 +1586,7 @@ describe("kit: sync status", () => {
   it("says sending or needs_answer while the latest run hasn't ended, whatever the link says", async () => {
     reset();
     const { connection, invoice, run } = await fixtures();
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     for (const [state, expected] of [["starting", "sending"], ["running", "sending"], ["awaiting_input", "needs_answer"]]) {
       await run.update({ state });
       const found = await status(connection, invoice);
@@ -1608,7 +1608,7 @@ describe("kit: sync status", () => {
     assert.deepStrictEqual([found.status, found.retry, found.error], ["cancelled", true, null]);
     // A link made since the stop wins.
     await tick();
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     found = await status(connection, invoice);
     assert.deepStrictEqual([found.status, found.qbId, found.summaryText, found.retry], ["in_quickbooks", "T1", "In QuickBooks", false]);
     // A stop since the link wins, and doesn't offer a retry (the record is in QuickBooks).
@@ -1625,7 +1625,7 @@ describe("kit: sync status", () => {
     await run.update({ state: "completed", outcome: "added", endedAt: new Date() });
     let found = await status(connection, invoice);
     assert.deepStrictEqual([found.status, found.qbId, found.summaryText, found.retry], ["done", null, "Added to QuickBooks", false]);
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     found = await status(connection, invoice);
     assert.deepStrictEqual([found.status, found.qbId, found.summaryText], ["in_quickbooks", "T1", "Added to QuickBooks"]);
     assert.strictEqual(String(found), "in_quickbooks");
@@ -1635,7 +1635,7 @@ describe("kit: sync status", () => {
     reset();
     const { account, connection, invoice } = await unsent();
     const second = await makeConnection(account, { qubeId: "conn-q-second" });
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     await tick();
     await makeRun(invoice, second, { state: "awaiting_input" });
     assert.strictEqual((await status(connection, invoice)).status, "in_quickbooks");

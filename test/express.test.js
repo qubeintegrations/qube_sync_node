@@ -392,7 +392,7 @@ describe("express: connect", () => {
 
   describe("links under review", () => {
     async function underReview(connection, record, qbId = "80000024-1760999990") {
-      const link = await connection.link(record, { kind: "customer", qbId, name: "Riverbend Electric" });
+      const link = await connection.link(record, { qbKind: "customer", qbId, name: "Riverbend Electric" });
       return kit.settings().store.updateQuickbooksRecord(link.id, { reviewSince: new Date(), reviewName: "Riverbend Plumbing" });
     }
 
@@ -424,7 +424,7 @@ describe("express: connect", () => {
       assert.deepStrictEqual([res.status, res.headers.location], [303, "/account"]);
       const [confirmed] = await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id, id: String(link.id) });
       assert.deepStrictEqual([confirmed.reviewSince, confirmed.name, confirmed.missingSince], [null, "Riverbend Plumbing", null]);
-      assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), "80000024-1760999990");
+      assert.strictEqual(await connection.qbIdFor(customer, { qbKind: "customer" }), "80000024-1760999990");
 
       link = await kit.settings().store.updateQuickbooksRecord(link.id, { reviewSince: new Date(), reviewName: "Riverbend Plumbing", name: "Riverbend Electric" });
       res = await request(app(), form(`/quickbooks/connections/${connection.id}/links/${link.id}/reject`, {}, account));
@@ -432,7 +432,7 @@ describe("express: connect", () => {
       const [rejected] = await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id, id: String(link.id) });
       assert.deepStrictEqual([rejected.reviewSince, rejected.name], [null, "Riverbend Electric"]);
       assert.ok(rejected.missingSince instanceof Date);
-      assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), null);
+      assert.strictEqual(await connection.qbIdFor(customer, { qbKind: "customer" }), null);
     });
 
     it("answers 404 for a link id that matches nothing or isn't an id, and lets any other error from settling through", async () => {
@@ -475,7 +475,7 @@ describe("express: connect", () => {
       const theirs = await underReview(other, tables.Customer.add({ name: "Theirs" }));
       const mineElsewhere = await makeConnection(account, { qubeId: "q-3" });
       const elsewhere = await underReview(mineElsewhere, tables.Customer.add({ name: "Mine" }), "80000030-1");
-      const current = await connection.link(tables.Customer.add({ name: "Current" }), { kind: "customer", qbId: "80000031-1" });
+      const current = await connection.link(tables.Customer.add({ name: "Current" }), { qbKind: "customer", qbId: "80000031-1" });
       for (const how of ["confirm", "reject"]) {
         for (const [conn, link] of [[other, theirs], [connection, elsewhere]]) {
           assert.strictEqual((await request(app(), form(`/quickbooks/connections/${conn.id}/links/${link.id}/${how}`, {}, account))).status, 404, `${how} ${link.id}`);

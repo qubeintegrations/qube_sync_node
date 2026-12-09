@@ -308,15 +308,15 @@ class Connection {
   // logged: the same QuickBooks record can stand for one of yours at a time. The same record and
   // id linked with another kind of the family (an item converted from service to non-inventory)
   // changes the row's kind.
-  async link(record, { kind, qbId, editSequence = null, name = null } = {}) {
-    const kindText = blank(kind) ? "" : String(kind);
+  async link(record, { qbKind, qbId, editSequence = null, name = null } = {}) {
+    const qbKindText = blank(qbKind) ? "" : String(qbKind);
     const qbIdText = blank(qbId) ? "" : String(qbId);
     if (qbIdText === "") throw new TypeError("QuBe Sync: link needs a qbId");
     // Inside holdingLinks (a handler of a run or request from before the last company file change)
     // the row is written stale, to be checked, and never displaces a current link.
     const held = this.linksHeldReason();
 
-    const list = familyFor(kindText);
+    const list = familyFor(qbKindText);
     const [type, id] = recordKey(record);
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -325,20 +325,20 @@ class Connection {
         return await this.store.transaction(async (tx) => {
           const lock = { limit: 1, lock: true };
           const [taken] = await tx.findQuickbooksRecords({ connectionId: this.id, list, qbId: qbIdText }, lock);
-          const [mine] = await tx.findQuickbooksRecords({ connectionId: this.id, kind: kindText, recordType: type, recordId: id }, lock);
+          const [mine] = await tx.findQuickbooksRecords({ connectionId: this.id, qbKind: qbKindText, recordType: type, recordId: id }, lock);
           if (held && [taken, mine].some((found) => found && inLinkState(found, "current"))) {
-            console.log(`QuBe Sync: connection ${this.id}: kept no ${kindText} link for ${qbIdText}, a current link stands: ${held}`);
+            console.log(`QuBe Sync: connection ${this.id}: kept no ${qbKindText} link for ${qbIdText}, a current link stands: ${held}`);
             return null;
           }
           if (this.#replaced(mine, taken)) {
-            console.log(`QuBe Sync: connection ${this.id}: ${type} ${id}'s ${kindText} ${mine.qbId} replaced by ${qbIdText}`);
+            console.log(`QuBe Sync: connection ${this.id}: ${type} ${id}'s ${qbKindText} ${mine.qbId} replaced by ${qbIdText}`);
             await tx.deleteQuickbooksRecord(mine.id);
           }
           if (this.#moved(taken, [type, id])) {
-            console.warn(`QuBe Sync: connection ${this.id}: ${kindText} ${qbIdText} moved from ${taken.recordType} ${taken.recordId} to ${type} ${id}`);
+            console.warn(`QuBe Sync: connection ${this.id}: ${qbKindText} ${qbIdText} moved from ${taken.recordType} ${taken.recordId} to ${type} ${id}`);
           }
           // Learned on the file it opens now: no longer the old file's. Held: to be checked.
-          const fields = { kind: kindText, list, qbId: qbIdText, recordType: type, recordId: id, staleSince: held ? new Date() : null, missingSince: null, reviewSince: null, reviewName: null };
+          const fields = { qbKind: qbKindText, list, qbId: qbIdText, recordType: type, recordId: id, staleSince: held ? new Date() : null, missingSince: null, reviewSince: null, reviewName: null };
           if (editSequence !== null && editSequence !== undefined) fields.editSequence = String(editSequence);
           if (name !== null && name !== undefined) fields.name = name;
           const row = taken || mine;
@@ -359,14 +359,14 @@ class Connection {
   // asked for as item or item_non_inventory). In the name family each kind is its own QuickBooks
   // record (a customer and a vendor are two names), so a customer's id is never handed out as a
   // vendor's. Throws a TypeError when the family has several and none is that kind.
-  async qbIdFor(record, { kind } = {}) {
+  async qbIdFor(record, { qbKind } = {}) {
     const [type, id] = recordKey(record);
     const mine = { connectionId: this.id, recordType: type, recordId: id };
-    const [exact] = only(await this.store.findQuickbooksRecords({ ...mine, kind: blank(kind) ? "" : String(kind), state: "current" }, { limit: 1 }), "current");
-    const family = familyFor(kind);
+    const [exact] = only(await this.store.findQuickbooksRecords({ ...mine, qbKind: blank(qbKind) ? "" : String(qbKind), state: "current" }, { limit: 1 }), "current");
+    const family = familyFor(qbKind);
     if (exact || family === "name") return exact ? exact.qbId : null;
 
-    const row = await this.#onlyOne({ ...mine, list: family }, `${type} ${id}'s ${kind}`);
+    const row = await this.#onlyOne({ ...mine, list: family }, `${type} ${id}'s ${qbKind}`);
     return row ? row.qbId : null;
   }
 
@@ -478,8 +478,8 @@ class Connection {
   }
 
   /** Your record linked to that QuickBooks id (the findRecord setting's), or null. */
-  async findLinked(qbId, { kind } = {}) {
-    const row = await this.quickbooksRecord(qbId, { kind });
+  async findLinked(qbId, { qbKind } = {}) {
+    const row = await this.quickbooksRecord(qbId, { qbKind });
     if (!row || blank(row.recordType)) return null;
     const record = await settings().findRecord(row.recordType, row.recordId);
     return record === undefined ? null : record;
@@ -489,10 +489,10 @@ class Connection {
   // it's looked up in that kind's family; without one, in every family, and an id found in more
   // than one (the same counter value is a customer and an account) throws a TypeError, so the
   // caller says which kind it means.
-  async quickbooksRecord(qbId, { kind } = {}) {
+  async quickbooksRecord(qbId, { qbKind } = {}) {
     const where = { connectionId: this.id, qbId: String(qbId) };
-    if (kind !== null && kind !== undefined) {
-      const [row] = only(await this.store.findQuickbooksRecords({ ...where, list: familyFor(kind), state: "current" }, { limit: 1 }), "current");
+    if (qbKind !== null && qbKind !== undefined) {
+      const [row] = only(await this.store.findQuickbooksRecords({ ...where, list: familyFor(qbKind), state: "current" }, { limit: 1 }), "current");
       return row || null;
     }
     return this.#onlyOne(where, `QuickBooks id ${qbId}`);
@@ -535,8 +535,8 @@ class Connection {
     const where = { ...given, state: "current" };
     const rows = only(await this.store.findQuickbooksRecords(where, { limit: 2 }), "current");
     if (rows.length > 1) {
-      const kinds = only(await this.store.findQuickbooksRecords(where), "current").map((row) => row.kind).sort().join(", ");
-      throw new TypeError(`QuBe Sync: ${what} is linked as more than one kind (${kinds}): pass kind`);
+      const kinds = only(await this.store.findQuickbooksRecords(where), "current").map((row) => row.qbKind).sort().join(", ");
+      throw new TypeError(`QuBe Sync: ${what} is linked as more than one kind (${kinds}): pass qbKind`);
     }
     return rows[0] || null;
   }
@@ -547,7 +547,7 @@ Connection.CLOCK_SKEW_SECONDS = 5 * 60;
 Connection.TYPES = Object.freeze(["realtime", "standard", "simulated"]);
 
 function staleKinds(rows) {
-  return [...new Set(rows.map((row) => row.kind))].sort();
+  return [...new Set(rows.map((row) => row.qbKind))].sort();
 }
 
 // ---------------------------------------------------------------------------

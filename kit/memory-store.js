@@ -222,9 +222,9 @@ class MemoryStore {
         conflict(`qube_quickbooks_records (connection_id, list, qb_id) ${kept.list} ${kept.qbId}`);
       }
       const hasRecord = kept.recordType !== null && kept.recordId !== null;
-      const sameRecord = (o) => o.kind === kept.kind && o.recordType === kept.recordType && o.recordId === kept.recordId;
+      const sameRecord = (o) => o.qbKind === kept.qbKind && o.recordType === kept.recordType && o.recordId === kept.recordId;
       if (hasRecord && clash((o) => same(o.connectionId, kept.connectionId) && sameRecord(o))) {
-        conflict(`qube_quickbooks_records (connection_id, kind, record) ${kept.kind} ${kept.recordType} ${kept.recordId}`);
+        conflict(`qube_quickbooks_records (connection_id, qb_kind, record) ${kept.qbKind} ${kept.recordType} ${kept.recordId}`);
       }
     }
   }
@@ -335,7 +335,7 @@ class MemoryStore {
   }
 
   #matching(where) {
-    const keys = ["id", "connectionId", "kind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
+    const keys = ["id", "connectionId", "qbKind", "list", "qbId", "recordType", "recordId"].filter((key) => where[key] !== undefined);
     return [...this.#table("quickbooksRecords").values()].filter(
       (row) => keys.every((key) => same(row[key], where[key])) && (where.state === undefined || inLinkState(loaded(row), where.state))
     );
@@ -347,7 +347,7 @@ class MemoryStore {
 
   // The distinct kinds of the rows where matches, sorted.
   async quickbooksRecordKinds(where) {
-    return [...new Set(this.#matching(where).map((row) => row.kind))].sort();
+    return [...new Set(this.#matching(where).map((row) => row.qbKind))].sort();
   }
 
   // Writes changes to every row where matches (as findQuickbooksRecords takes it): how many.
@@ -358,11 +358,11 @@ class MemoryStore {
   }
 
   async createQuickbooksRecord(fields) {
-    const { connectionId, kind, list, qbId, editSequence = null, name = null, recordType = null, recordId = null } = fields;
+    const { connectionId, qbKind, list, qbId, editSequence = null, name = null, recordType = null, recordId = null } = fields;
     const { staleSince = null, missingSince = null, reviewSince = null, reviewName = null } = fields;
     return this.#insert("quickbooksRecords", {
       connectionId,
-      kind,
+      qbKind,
       list,
       qbId: text(qbId),
       editSequence: text(editSequence),

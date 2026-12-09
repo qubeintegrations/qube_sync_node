@@ -120,9 +120,9 @@ class ConnectionEvents {
   // same name (kept); review: found under another name ({ link, record, oldName, newName }), unused
   // until you ask the customer and call confirmLink or rejectLink; missing: not found, kept unused
   // (review a missing transaction before it's sent again). staleLeft: 0 once all are done.
-  async linksChecked({ kind, found, review, missing, staleLeft }) {
+  async linksChecked({ qbKind, found, review, missing, staleLeft }) {
     console.log(
-      `QuBe Sync: connection ${this.connection.id}: ${kind} links checked on its company file: ${found} found (${review.length} to review), ${missing.length} missing, ${staleLeft} still to check`
+      `QuBe Sync: connection ${this.connection.id}: ${qbKind} links checked on its company file: ${found} found (${review.length} to review), ${missing.length} missing, ${staleLeft} still to check`
     );
   }
 

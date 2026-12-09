@@ -153,7 +153,7 @@ class CreateInvoice extends kit.Operation {
     calls.push(["ended", event.outcome, this.run.id, this.connection.id]);
     this.record.status = "sent";
     const txn = (event.output && event.output.record) || {};
-    if (txn.txn_id) await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
+    if (txn.txn_id) await this.connection.link(this.record, { qbKind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
   }
 
   async failed(event) {
@@ -223,10 +223,10 @@ class Events extends kit.ConnectionEvents {
     const owner = await this.owner();
     calls.push(["companyFileChanged", this.connection.id, owner.id, this.connection.status]);
   }
-  async linksChecked({ kind, found, relinked, review, missing, staleLeft }) {
+  async linksChecked({ qbKind, found, relinked, review, missing, staleLeft }) {
     calls.push([
       "linksChecked",
-      kind,
+      qbKind,
       found,
       relinked.map((link) => link.qbId),
       review.map((r) => [r.record && r.record.id, r.oldName, r.newName]),

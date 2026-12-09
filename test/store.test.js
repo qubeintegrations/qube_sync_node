@@ -41,7 +41,7 @@ describe("schema.sql", () => {
       "INDEX index_qube_runs_on_record_and_operation ON qube_runs (record_type, record_id, operation, created_at)",
       "UNIQUE INDEX index_qube_notifications_on_run_and_delivery ON qube_notifications (run_id, delivery_id)",
       "UNIQUE INDEX index_qube_quickbooks_records_on_qb_id ON qube_quickbooks_records (connection_id, list, qb_id)",
-      "UNIQUE INDEX index_qube_quickbooks_records_on_record ON qube_quickbooks_records (connection_id, kind, record_type, record_id)",
+      "UNIQUE INDEX index_qube_quickbooks_records_on_record ON qube_quickbooks_records (connection_id, qb_kind, record_type, record_id)",
       "INDEX index_qube_quickbooks_records_on_connection_and_record ON qube_quickbooks_records (connection_id, record_type, record_id)",
       "INDEX index_qube_runs_on_connection_record_and_state ON qube_runs (connection_id, record_type, record_id, operation, state)",
       "UNIQUE INDEX index_qube_sync_marks_on_connection_and_workflow ON qube_sync_marks (connection_id, workflow)",
@@ -72,7 +72,7 @@ describe("familyFor", () => {
       itemized: "itemized",
       "": "",
     };
-    for (const [kind, family] of Object.entries(cases)) assert.strictEqual(kit.familyFor(kind), family, kind);
+    for (const [qbKind, family] of Object.entries(cases)) assert.strictEqual(kit.familyFor(qbKind), family, qbKind);
     assert.strictEqual(kit.familyFor(null), "");
   });
 });

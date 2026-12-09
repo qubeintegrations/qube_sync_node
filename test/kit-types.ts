@@ -95,7 +95,7 @@ class CreateInvoice extends Operation<Invoice> {
     return withoutNils({
       operation: "invoice.create",
       params: {
-        customer_ref: await this.quickbooksRef(customer, { kind: "customer", name: customer && customer.name }),
+        customer_ref: await this.quickbooksRef(customer, { qbKind: "customer", name: customer && customer.name }),
         ref_number: asString(this.record.number),
       },
     });
@@ -106,7 +106,7 @@ class CreateInvoice extends Operation<Invoice> {
     if (event.outcome !== "added") return;
     const output = event.output as { record?: { txn_id?: string; ref_number?: string } } | null;
     const txn = (output && output.record) || {};
-    const row: QuickbooksRecordRow | null = await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
+    const row: QuickbooksRecordRow | null = await this.connection.link(this.record, { qbKind: "invoice", qbId: txn.txn_id, name: txn.ref_number });
     this.record.status = row && row.qbId ? "sent" : this.record.status;
   }
 
@@ -127,7 +127,7 @@ class FindCustomer extends PlainRequest<Customer> {
   async answered(event: RequestEvent) {
     const response = event.responseJson as { data?: Array<{ list_id: string; full_name: string }> } | null;
     const found = response && response.data && response.data[0];
-    if (found && this.connection) await this.connection.link(this.record, { kind: "customer", qbId: found.list_id, name: found.full_name });
+    if (found && this.connection) await this.connection.link(this.record, { qbKind: "customer", qbId: found.list_id, name: found.full_name });
   }
 
   async timedOut(event: RequestEvent) {
@@ -153,8 +153,8 @@ class QuickbooksConnectionEvents extends ConnectionEvents {
     console.log(changed, at, this.connection.status);
   }
 
-  async linksChecked({ kind, review, staleLeft }: LinksChecked) {
-    for (const { link, oldName, newName } of review) console.log(kind, link.qbId, oldName, newName, link.reviewName);
+  async linksChecked({ qbKind, review, staleLeft }: LinksChecked) {
+    for (const { link, oldName, newName } of review) console.log(qbKind, link.qbId, oldName, newName, link.reviewName);
     if (staleLeft === 0) console.log("every link checked");
   }
 
@@ -164,7 +164,7 @@ class QuickbooksConnectionEvents extends ConnectionEvents {
 }
 
 async function companyFile(connection: Connection, invoice: Invoice): Promise<string> {
-  const stale: QuickbooksRecordRow[] = await connection.staleLinks({ kind: "customer" });
+  const stale: QuickbooksRecordRow[] = await connection.staleLinks({ qbKind: "customer" });
   const [first] = await connection.reviewLinks();
   if (first) await connection.confirmLink(first);
   const missing = await connection.missingLinks();
@@ -235,8 +235,8 @@ app.use(questions({ limit: "50kb" }));
 async function page(invoice: Invoice, account: Account, csrfToken: string): Promise<string> {
   const [connection] = await Connection.ownedBy(account);
   const started: Run = await CreateInvoice.start(invoice, connection);
-  const qbId: string | null = await connection.qbIdFor(invoice.customer!, { kind: "customer" });
-  const linked = await connection.findLinked<Customer>("80000001-1", { kind: "customer" });
+  const qbId: string | null = await connection.qbIdFor(invoice.customer!, { qbKind: "customer" });
+  const linked = await connection.findLinked<Customer>("80000001-1", { qbKind: "customer" });
   const latest = await Run.latestFor(invoice, "create_invoice");
   const html: string = renderRunStatus(latest, { csrfToken }) + renderQuestion(latest, { csrfToken, nonce: null, mount: "" });
   const sentence: string = started.summaryText();

@@ -100,7 +100,7 @@ const STORE_COLUMNS = Object.freeze({
   qube_quickbooks_records: Object.freeze({
     id: "id",
     connectionId: "connection_id",
-    kind: "kind",
+    qbKind: "qb_kind",
     list: "list",
     qbId: "qb_id",
     editSequence: "edit_sequence",
@@ -163,8 +163,8 @@ const NAME_KINDS = Object.freeze(["customer", "vendor", "employee", "other_name"
 // QuickBooks Enterprise 24.0): customers, vendors, employees and other names share one counter,
 // every item type shares another, and each other list (accounts, classes, terms...) has its own,
 // while the same counter value turns up in several families.
-function familyFor(kind) {
-  const text = kind === null || kind === undefined ? "" : String(kind);
+function familyFor(qbKind) {
+  const text = qbKind === null || qbKind === undefined ? "" : String(qbKind);
   if (NAME_KINDS.includes(text)) return "name";
   if (text === "item" || text.startsWith("item_")) return "item";
   return text;

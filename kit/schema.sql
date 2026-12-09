@@ -40,6 +40,10 @@
 --   ALTER TABLE qube_quickbooks_records ADD COLUMN review_since timestamp;
 --   ALTER TABLE qube_quickbooks_records ADD COLUMN review_name varchar;
 --
+-- Upgrading from qubesync 0.4: a link's QuickBooks record kind is qb_kind (it was kind). The
+-- rename keeps the rows and the index on them (PostgreSQL, MySQL 8.0+, SQLite 3.25+):
+--   ALTER TABLE qube_quickbooks_records RENAME COLUMN kind TO qb_kind;
+--
 -- A store's locks (withRunLock, withConnectionLock, withRequestLock) are a row lock in a
 -- transaction. On PostgreSQL take it with `SELECT ... FOR NO KEY UPDATE`: plain FOR UPDATE also
 -- blocks the foreign-key check of a run or QuickBooks id inserted against that connection from
@@ -107,7 +111,7 @@ CREATE UNIQUE INDEX index_qube_notifications_on_run_and_delivery ON qube_notific
 CREATE TABLE qube_quickbooks_records (
   id bigserial PRIMARY KEY,
   connection_id bigint NOT NULL,
-  kind varchar(100) NOT NULL,
+  qb_kind varchar(100) NOT NULL,
   list varchar(100) NOT NULL,
   qb_id varchar(100) NOT NULL,
   edit_sequence varchar,
@@ -125,7 +129,7 @@ CREATE TABLE qube_quickbooks_records (
 -- A ListID is unique within its list family (familyFor), not within one kind: every item type
 -- shares a counter, and so do customers, vendors, employees and other names.
 CREATE UNIQUE INDEX index_qube_quickbooks_records_on_qb_id ON qube_quickbooks_records (connection_id, list, qb_id);
-CREATE UNIQUE INDEX index_qube_quickbooks_records_on_record ON qube_quickbooks_records (connection_id, kind, record_type, record_id);
+CREATE UNIQUE INDEX index_qube_quickbooks_records_on_record ON qube_quickbooks_records (connection_id, qb_kind, record_type, record_id);
 -- A record's links on a connection whatever their kind: sync status, inQuickbooksSql.
 CREATE INDEX index_qube_quickbooks_records_on_connection_and_record ON qube_quickbooks_records (connection_id, record_type, record_id);
 

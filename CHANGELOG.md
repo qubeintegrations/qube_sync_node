@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- A QuickBooks record kind is `qbKind` in every kit API, and `qb_kind` in the store, as in
+  qube_rails. No alias for the old name:
+  - options: `connection.link(record, { qbKind, qbId, ... })`, `qbIdFor(record, { qbKind })`,
+    `findLinked(qbId, { qbKind })`, `quickbooksRecord(qbId, { qbKind })`,
+    `operation.quickbooksRef(record, { qbKind, name })`, and the `where` of `staleLinks`,
+    `missingLinks`, `reviewLinks`, `hasStaleLinks` and `countStaleLinks`;
+  - a link row's `qbKind`, and `NewQuickbooksRecord` / `QuickbooksRecordWhere`'s `qbKind` (a store
+    reads and writes it);
+  - `ConnectionEvents#linksChecked({ qbKind, found, relinked, review, missing, staleLeft })`;
+  - `LinkCheck.qbKind` (a check class's kind).
+
+  Keys QuBe Sync sends stay `kind`: a `records` notification's entries, an ending's references, a
+  question's fields, columns and choices. **Before this version serves traffic**, rename the column
+  (PostgreSQL, MySQL 8.0+, SQLite 3.25+; the rename keeps the rows and the unique index on them) and
+  map `qbKind` to it in your store (`STORE_COLUMNS` has it), then run `qubesync/kit/store-tests`:
+
+  ```sql
+  ALTER TABLE qube_quickbooks_records RENAME COLUMN kind TO qb_kind;
+  ```
+
 ## [0.4.0] - 2026-11-28
 
 For QuBe Sync's new workflow webhook shape, request webhooks that may have been applied or come

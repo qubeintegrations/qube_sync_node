@@ -27,8 +27,8 @@ const kinds = new Map();
 
 class LinkCheck extends PlainRequest {
   /** "list_id" or "txn_id": what kind's query looks records up by, or null when it can't. */
-  static idParam(kind) {
-    const entry = Object.prototype.hasOwnProperty.call(OPERATIONS, `${kind}.query`) ? OPERATIONS[`${kind}.query`] : null;
+  static idParam(qbKind) {
+    const entry = Object.prototype.hasOwnProperty.call(OPERATIONS, `${qbKind}.query`) ? OPERATIONS[`${qbKind}.query`] : null;
     return entry ? entry.idParam || null : null;
   }
 
@@ -39,22 +39,22 @@ class LinkCheck extends PlainRequest {
     if (!connection.connected() || blank(connection.qubeId)) return [];
 
     const queued = [];
-    for (const kind of await connection.staleKinds()) {
-      if (LinkCheck.idParam(kind) === null) {
-        await LinkCheck.keepMissing(connection, kind);
+    for (const qbKind of await connection.staleKinds()) {
+      if (LinkCheck.idParam(qbKind) === null) {
+        await LinkCheck.keepMissing(connection, qbKind);
         continue;
       }
       try {
-        const row = await LinkCheck.for(kind).queue(connection, connection);
+        const row = await LinkCheck.for(qbKind).queue(connection, connection);
         if (row) queued.push(row);
       } catch (err) {
         if (err instanceof OldFileWorkPending) {
-          console.log(`QuBe Sync: connection ${connection.id}: its ${kind} link check waits: ${err.message}`);
+          console.log(`QuBe Sync: connection ${connection.id}: its ${qbKind} link check waits: ${err.message}`);
           continue;
         }
         if (!isRefused(err)) throw err;
-        console.warn(`QuBe Sync: connection ${connection.id}: couldn't check its ${kind} links (${err.status})`);
-        await LinkCheck.giveUpIfExhausted(connection, kind);
+        console.warn(`QuBe Sync: connection ${connection.id}: couldn't check its ${qbKind} links (${err.status})`);
+        await LinkCheck.giveUpIfExhausted(connection, qbKind);
       }
     }
     return queued;
@@ -67,19 +67,19 @@ class LinkCheck extends PlainRequest {
   static async revive(connection, staleKinds) {
     if (!connection.connected() || blank(connection.qubeId)) return;
 
-    for (const kind of staleKinds) {
+    for (const qbKind of staleKinds) {
       try {
-        if (LinkCheck.idParam(kind) === null) {
-          await LinkCheck.keepMissing(connection, kind);
+        if (LinkCheck.idParam(qbKind) === null) {
+          await LinkCheck.keepMissing(connection, qbKind);
           continue;
         }
-        const check = LinkCheck.for(kind);
+        const check = LinkCheck.for(qbKind);
         const last = await connection.store.latestRequest(CONNECTION_RECORD_TYPE, String(connection.id), check.slug, { connectionId: connection.id });
         if (last && !dormant(last, connection)) continue;
 
         if (last && blank(last.endedAt) && !blank(last.qubeId)) {
           if (!(await failUnanswered(connection, last))) continue;
-          if (await LinkCheck.giveUpIfExhausted(connection, kind)) continue;
+          if (await LinkCheck.giveUpIfExhausted(connection, qbKind)) continue;
         } else if (last && blank(last.endedAt)) {
           // The back-off counts from this try.
           await connection.store.updateRequest(last.id, { updatedAt: new Date() });
@@ -87,8 +87,8 @@ class LinkCheck extends PlainRequest {
         await check.queue(connection, connection);
       } catch (err) {
         if (!(err instanceof APIError || err instanceof OldFileWorkPending || isNoAnswer(err))) throw err;
-        console.warn(`QuBe Sync: connection ${connection.id}: couldn't queue its ${kind} link check again (${err.name})`);
-        if (isRefused(err)) await LinkCheck.giveUpIfExhausted(connection, kind);
+        console.warn(`QuBe Sync: connection ${connection.id}: couldn't queue its ${qbKind} link check again (${err.name})`);
+        if (isRefused(err)) await LinkCheck.giveUpIfExhausted(connection, qbKind);
       }
     }
   }
@@ -97,37 +97,37 @@ class LinkCheck extends PlainRequest {
   // and the kind's last check that answered, MAX_ATTEMPTS of its checks have failed (an error, a
   // timeout, a discard, an answer it can't trust, no answer), or MAX_ATTEMPTS of its queues were
   // refused for good (LASTING_REFUSALS). Resolves to whether it gave up.
-  static async giveUpIfExhausted(connection, kind) {
-    const { failures, refusals } = await recentFailures(connection, kind);
+  static async giveUpIfExhausted(connection, qbKind) {
+    const { failures, refusals } = await recentFailures(connection, qbKind);
     if (failures < LinkCheck.MAX_ATTEMPTS && refusals < LinkCheck.MAX_ATTEMPTS) return false;
 
     const why = failures >= LinkCheck.MAX_ATTEMPTS ? `${LinkCheck.MAX_ATTEMPTS} failed tries` : `${LinkCheck.MAX_ATTEMPTS} refused queues`;
-    console.warn(`QuBe Sync: connection ${connection.id}: gave up on its ${kind} link check after ${why}; its links are kept as missing`);
-    await LinkCheck.keepMissing(connection, kind);
+    console.warn(`QuBe Sync: connection ${connection.id}: gave up on its ${qbKind} link check after ${why}; its links are kept as missing`);
+    await LinkCheck.keepMissing(connection, qbKind);
     return true;
   }
 
   // A kind's stale links (one no query can look up, or one given up on): kept as missing, and
   // reported like a checked batch.
-  static async keepMissing(connection, kind) {
+  static async keepMissing(connection, qbKind) {
     const settled = await connection.store.transaction(async (tx) => {
-      const rows = only(await tx.findQuickbooksRecords({ connectionId: connection.id, kind, state: "stale" }), "stale");
+      const rows = only(await tx.findQuickbooksRecords({ connectionId: connection.id, qbKind, state: "stale" }), "stale");
       const now = new Date();
       const links = [];
       for (const row of rows) links.push(await tx.updateQuickbooksRecord(row.id, { staleSince: null, missingSince: now }));
       return links;
     });
-    if (settled.length > 0) await report(connection, kind, { relinked: [], review: [], missing: settled });
+    if (settled.length > 0) await report(connection, qbKind, { relinked: [], review: [], missing: settled });
   }
 
   /** The check for one kind, as its own class (a request is keyed by record and slug). */
-  static for(kind) {
-    const text = String(kind);
+  static for(qbKind) {
+    const text = String(qbKind);
     if (!KIND_PATTERN.test(text)) throw new TypeError(`QuBe Sync: no kind ${JSON.stringify(text)} to check`);
     if (!kinds.has(text)) {
       const Check = class extends LinkCheck {};
       Object.defineProperty(Check, "name", { value: `LinkCheck(${text})` });
-      Check.kind = text;
+      Check.qbKind = text;
       Check.slug = `${SLUG_PREFIX}${text}`;
       Check.operation = `${text}.query`;
       kinds.set(text, Check);
@@ -138,21 +138,21 @@ class LinkCheck extends PlainRequest {
   /** The check class for a slug, or null when it isn't one. */
   static forSlug(slug) {
     if (typeof slug !== "string" || !slug.startsWith(SLUG_PREFIX)) return null;
-    const kind = slug.slice(SLUG_PREFIX.length);
-    return KIND_PATTERN.test(kind) ? LinkCheck.for(kind) : null;
+    const qbKind = slug.slice(SLUG_PREFIX.length);
+    return KIND_PATTERN.test(qbKind) ? LinkCheck.for(qbKind) : null;
   }
 
   static async queue(_record, connection) {
     const on = connection instanceof Connection ? connection : new Connection(connection);
-    if (!on.connected() || LinkCheck.idParam(this.kind) === null) return null;
-    if (!(await on.hasStaleLinks({ kind: this.kind }))) return null;
+    if (!on.connected() || LinkCheck.idParam(this.qbKind) === null) return null;
+    if (!(await on.hasStaleLinks({ qbKind: this.qbKind }))) return null;
 
     return super.queue(on, on);
   }
 
   // Up to BATCH of the kind's stale links, oldest first.
   static async kindLinks(connection) {
-    return connection.staleLinks({ kind: this.kind }, { limit: LinkCheck.BATCH });
+    return connection.staleLinks({ qbKind: this.qbKind }, { limit: LinkCheck.BATCH });
   }
 
   // Its record is its connection.
@@ -164,7 +164,7 @@ class LinkCheck extends PlainRequest {
   async params() {
     const links = await this.constructor.kindLinks(this.connection);
     const ids = links.map((link) => link.qbId);
-    return { [LinkCheck.idParam(this.constructor.kind)]: ids };
+    return { [LinkCheck.idParam(this.constructor.qbKind)]: ids };
   }
 
   // The answer settles each id it asked about that's still stale (or was given up on). Reported
@@ -176,7 +176,7 @@ class LinkCheck extends PlainRequest {
     this.settled = await this.#settle(event);
     if (!this.settled) return;
     const { relinked, review, missing } = this.settled;
-    if (!(late && relinked.length === 0 && review.length === 0 && missing.length === 0)) await report(this.connection, this.constructor.kind, this.settled);
+    if (!(late && relinked.length === 0 && review.length === 0 && missing.length === 0)) await report(this.connection, this.constructor.qbKind, this.settled);
     this.next = true;
   }
 
@@ -202,15 +202,15 @@ class LinkCheck extends PlainRequest {
   // After the row's lock: a give-up, and the next batch (revive queues one that can't go now).
   async handle(event) {
     await super.handle(event);
-    if (this.failedCheck && !this.#fromOldFile()) await LinkCheck.giveUpIfExhausted(this.connection, this.constructor.kind);
+    if (this.failedCheck && !this.#fromOldFile()) await LinkCheck.giveUpIfExhausted(this.connection, this.constructor.qbKind);
     if (!this.next) return;
 
     try {
       await this.constructor.queue(this.connection, this.connection);
     } catch (err) {
       if (!(err instanceof APIError || err instanceof OldFileWorkPending || isNoAnswer(err))) throw err;
-      console.warn(`QuBe Sync: connection ${this.connection.id}: couldn't queue its next ${this.constructor.kind} link check (${err.name})`);
-      if (isRefused(err)) await LinkCheck.giveUpIfExhausted(this.connection, this.constructor.kind);
+      console.warn(`QuBe Sync: connection ${this.connection.id}: couldn't queue its next ${this.constructor.qbKind} link check (${err.name})`);
+      if (isRefused(err)) await LinkCheck.giveUpIfExhausted(this.connection, this.constructor.qbKind);
     }
   }
 
@@ -218,18 +218,18 @@ class LinkCheck extends PlainRequest {
   // an answer from a file the connection has switched from): nothing is settled.
   async #settle(event) {
     const { connection } = this;
-    const { kind } = this.constructor;
+    const { qbKind } = this.constructor;
     if (this.#fromOldFile()) {
-      console.warn(`QuBe Sync: connection ${connection.id}: ${kind} link check ${this.queuedRequest.id} was queued before its company file changed; nothing settled`);
+      console.warn(`QuBe Sync: connection ${connection.id}: ${qbKind} link check ${this.queuedRequest.id} was queued before its company file changed; nothing settled`);
       return null;
     }
 
-    const key = LinkCheck.idParam(kind);
+    const key = LinkCheck.idParam(qbKind);
     const params = this.queuedRequest.params || {};
     const asked = [].concat(params[key] === undefined || params[key] === null ? [] : params[key]).map(String);
     const found = foundRows(event, key, asked);
     if (!found) {
-      console.warn(`QuBe Sync: connection ${connection.id}: ${kind} link check answered unexpectedly; nothing settled, its links stay stale`);
+      console.warn(`QuBe Sync: connection ${connection.id}: ${qbKind} link check answered unexpectedly; nothing settled, its links stay stale`);
       return null;
     }
 
@@ -239,7 +239,7 @@ class LinkCheck extends PlainRequest {
     const now = new Date();
     for (const qbId of asked) {
       // Locked, as keepMissing and link do. A link given up on (missing) that this answer finds is found after all.
-      const [row] = await connection.store.findQuickbooksRecords({ connectionId: connection.id, kind, qbId }, { limit: 1, lock: true });
+      const [row] = await connection.store.findQuickbooksRecords({ connectionId: connection.id, qbKind, qbId }, { limit: 1, lock: true });
       const link = row && (inLinkState(row, "stale") || inLinkState(row, "missing")) ? row : null;
       if (!link) continue; // settled already: a redelivery, or linked again by a run since
 
@@ -291,10 +291,10 @@ async function failUnanswered(connection, row) {
 }
 
 // { failures, refusals } since the kind's last check that answered (and the last company file change).
-async function recentFailures(connection, kind) {
+async function recentFailures(connection, qbKind) {
   const rows = await connection.store.recentRequests({
     connectionId: connection.id,
-    operation: LinkCheck.for(kind).slug,
+    operation: LinkCheck.for(qbKind).slug,
     since: connection.companyFileChangedAt || null,
     limit: 4 * LinkCheck.MAX_ATTEMPTS,
   });
@@ -310,12 +310,12 @@ async function recentFailures(connection, kind) {
   return { failures, refusals };
 }
 
-async function report(connection, kind, { relinked, review, missing }) {
+async function report(connection, qbKind, { relinked, review, missing }) {
   const found = relinked.length + review.length;
-  console.log(`QuBe Sync: connection ${connection.id}: ${kind} links checked: ${found} found (${review.length} to review), ${missing.length} missing`);
+  console.log(`QuBe Sync: connection ${connection.id}: ${qbKind} links checked: ${found} found (${review.length} to review), ${missing.length} missing`);
   const staleLeft = await connection.countStaleLinks();
   const Events = settings().connectionEvents;
-  await new Events(connection).linksChecked({ kind, found, relinked, review, missing, staleLeft });
+  await new Events(connection).linksChecked({ qbKind, found, relinked, review, missing, staleLeft });
 }
 
 // The answer's rows by id, or null when it isn't a success holding only rows it asked about.

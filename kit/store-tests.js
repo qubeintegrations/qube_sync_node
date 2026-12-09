@@ -415,14 +415,14 @@ function storeTests(makeStore, options) {
 
   describe("store: QuickBooks records", () => {
     async function record(store, connection, fields) {
-      return store.createQuickbooksRecord({ connectionId: connection.id, kind: "customer", list: "name", qbId: "80000001-1", ...fields });
+      return store.createQuickbooksRecord({ connectionId: connection.id, qbKind: "customer", list: "name", qbId: "80000001-1", ...fields });
     }
 
     it("creates rows with their defaults, finds them by any of their fields, and keeps their order", async () => {
       const store = await makeStore();
       const connection = await withConnection(store);
       const first = await record(store, connection, { recordType: "Customer", recordId: "1", editSequence: "171", name: "Riverbend" });
-      const second = await record(store, connection, { kind: "item_service", list: "item", qbId: "80000001-1" });
+      const second = await record(store, connection, { qbKind: "item_service", list: "item", qbId: "80000001-1" });
       assert.strictEqual(second.editSequence, null);
       assert.strictEqual(second.recordType, null);
       assert.strictEqual(second.recordId, null);
@@ -430,7 +430,7 @@ function storeTests(makeStore, options) {
       assert.deepStrictEqual(all.map((row) => String(row.id)), [String(first.id), String(second.id)]);
       const byQbId = await store.findQuickbooksRecords({ connectionId: connection.id, qbId: "80000001-1" }, { limit: 1 });
       assert.strictEqual(byQbId.length, 1);
-      const byRecord = await store.findQuickbooksRecords({ connectionId: connection.id, kind: "customer", recordType: "Customer", recordId: "1" });
+      const byRecord = await store.findQuickbooksRecords({ connectionId: connection.id, qbKind: "customer", recordType: "Customer", recordId: "1" });
       assert.strictEqual(byRecord[0].editSequence, "171");
       assert.strictEqual(byRecord[0].name, "Riverbend");
       assert.deepStrictEqual(await store.findQuickbooksRecords({ connectionId: connection.id, list: "account" }), []);
@@ -443,11 +443,11 @@ function storeTests(makeStore, options) {
       const connection = await withConnection(store);
       const other = await withConnection(store, { ownerId: "2" });
       await record(store, connection, { recordType: "Customer", recordId: "1" });
-      await rejectsConflict(() => record(store, connection, { kind: "vendor" }));
+      await rejectsConflict(() => record(store, connection, { qbKind: "vendor" }));
       await rejectsConflict(() => record(store, connection, { qbId: "80000002-1", recordType: "Customer", recordId: "1" }));
       await record(store, other, { recordType: "Customer", recordId: "1" });
-      await record(store, connection, { kind: "account", list: "account" });
-      await record(store, connection, { kind: "vendor", qbId: "80000002-1", recordType: "Customer", recordId: "1" });
+      await record(store, connection, { qbKind: "account", list: "account" });
+      await record(store, connection, { qbKind: "vendor", qbId: "80000002-1", recordType: "Customer", recordId: "1" });
       // Rows with no record never clash on the record key.
       await record(store, connection, { qbId: "80000003-1" });
       await record(store, connection, { qbId: "80000004-1" });
@@ -457,8 +457,8 @@ function storeTests(makeStore, options) {
       const store = await makeStore();
       const connection = await withConnection(store);
       const made = await record(store, connection);
-      const updated = await store.updateQuickbooksRecord(made.id, { kind: "vendor", editSequence: "172", recordType: "Customer", recordId: "1" });
-      assert.strictEqual(updated.kind, "vendor");
+      const updated = await store.updateQuickbooksRecord(made.id, { qbKind: "vendor", editSequence: "172", recordType: "Customer", recordId: "1" });
+      assert.strictEqual(updated.qbKind, "vendor");
       assert.strictEqual(updated.editSequence, "172");
       await rejectsConflict(async () => {
         const second = await record(store, connection, { qbId: "80000002-1" });
@@ -483,7 +483,7 @@ function storeTests(makeStore, options) {
       assert.deepStrictEqual(await ids({ connectionId: connection.id, state: "stale" }), [String(current.id), String(second.id)]);
       assert.deepStrictEqual(await ids({ connectionId: connection.id, state: "current" }), []);
       assert.deepStrictEqual(await ids({ connectionId: other.id, state: "current" }), [String(theirs.id)]);
-      assert.strictEqual((await store.findQuickbooksRecords({ connectionId: connection.id, kind: "customer", state: "stale" }, { limit: 1 })).length, 1);
+      assert.strictEqual((await store.findQuickbooksRecords({ connectionId: connection.id, qbKind: "customer", state: "stale" }, { limit: 1 })).length, 1);
 
       await store.updateQuickbooksRecord(current.id, { staleSince: null, missingSince: at });
       const review = await store.updateQuickbooksRecord(second.id, { staleSince: null, reviewSince: at, reviewName: "Northwind Ltd" });
@@ -509,10 +509,10 @@ function storeTests(makeStore, options) {
       const connection = await withConnection(store);
       const other = await withConnection(store, { ownerId: "2" });
       const first = await record(store, connection, { recordType: "Customer", recordId: "1" });
-      await record(store, connection, { kind: "invoice", list: "invoice", qbId: "1A-1", recordType: "Invoice", recordId: "1" });
-      await record(store, connection, { kind: "invoice", list: "invoice", qbId: "1B-1", recordType: "Invoice", recordId: "2" });
-      await record(store, other, { kind: "account", list: "account" });
-      await store.updateQuickbooksRecords({ connectionId: connection.id, kind: "invoice" }, { staleSince: new Date() });
+      await record(store, connection, { qbKind: "invoice", list: "invoice", qbId: "1A-1", recordType: "Invoice", recordId: "1" });
+      await record(store, connection, { qbKind: "invoice", list: "invoice", qbId: "1B-1", recordType: "Invoice", recordId: "2" });
+      await record(store, other, { qbKind: "account", list: "account" });
+      await store.updateQuickbooksRecords({ connectionId: connection.id, qbKind: "invoice" }, { staleSince: new Date() });
       assert.strictEqual(await store.countQuickbooksRecords({ connectionId: connection.id }), 3);
       assert.strictEqual(await store.countQuickbooksRecords({ connectionId: connection.id, state: "stale" }), 2);
       assert.deepStrictEqual([...(await store.quickbooksRecordKinds({ connectionId: connection.id }))].sort(), ["customer", "invoice"]);
@@ -734,8 +734,8 @@ function storeTests(makeStore, options) {
       const request = await withRequest(store, connection);
       const keptRequest = await withRequest(store, other);
       await store.takeRequestDelivery(request.id, "pr-1:response_received", { page: 1, state: "response_received" });
-      await store.createQuickbooksRecord({ connectionId: connection.id, kind: "customer", list: "name", qbId: "Q1" });
-      await store.createQuickbooksRecord({ connectionId: other.id, kind: "customer", list: "name", qbId: "Q1" });
+      await store.createQuickbooksRecord({ connectionId: connection.id, qbKind: "customer", list: "name", qbId: "Q1" });
+      await store.createQuickbooksRecord({ connectionId: other.id, qbKind: "customer", list: "name", qbId: "Q1" });
       await store.advanceSyncMark(connection.id, "pull_changes", new Date());
       await store.advanceSyncMark(other.id, "pull_changes", new Date());
 
@@ -834,7 +834,7 @@ function storeTests(makeStore, options) {
       assert.strictEqual((await status()).status, "needs_answer");
       await store.updateRun(run.id, { state: "completed", outcome: "added", endedAt: new Date() });
       await tick();
-      await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+      await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
       const linked = await status();
       assert.deepStrictEqual([linked.status, linked.qbId], ["in_quickbooks", "T1"]);
       assert.strictEqual((await SyncStatus.for(elsewhere, invoice, "create_invoice")).status, "sending");
@@ -844,7 +844,7 @@ function storeTests(makeStore, options) {
       const store = await makeStore();
       const connection = await connectionOn(store);
       const invoice = new StoreTestInvoice(7);
-      await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+      await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
       await tick();
       await withRun(store, connection, { recordType: "StoreTestInvoice", state: "failed", endedAt: new Date(), error: "Refused" });
       const status = await SyncStatus.for(connection, invoice, "create_invoice");
@@ -862,8 +862,8 @@ function storeTests(makeStore, options) {
       await query("INSERT INTO qube_store_test_invoices (id) VALUES (1), (2), (3), (4)");
       const connection = await connectionOn(store);
       const elsewhere = await connectionOn(store, { ownerId: "2" });
-      await connection.link(new StoreTestInvoice(1), { kind: "invoice", qbId: "T1" });
-      await elsewhere.link(new StoreTestInvoice(2), { kind: "invoice", qbId: "T2" });
+      await connection.link(new StoreTestInvoice(1), { qbKind: "invoice", qbId: "T1" });
+      await elsewhere.link(new StoreTestInvoice(2), { qbKind: "invoice", qbId: "T2" });
       const run = (id, state, on = connection) => withRun(store, on, { recordType: "StoreTestInvoice", recordId: String(id), state });
       await run(2, "awaiting_input");
       await run(3, "running");
@@ -895,10 +895,10 @@ function storeTests(makeStore, options) {
       const store = await makeStore();
       const connection = await connectionOn(store);
       const customer = new StoreTestCustomer(1);
-      await connection.link(customer, { kind: "customer", qbId: "80000001-1", editSequence: "171", name: "Riverbend" });
-      assert.strictEqual(await connection.qbIdFor(customer, { kind: "customer" }), "80000001-1");
-      const row = await connection.quickbooksRecord("80000001-1", { kind: "customer" });
-      assert.deepStrictEqual([row.kind, row.list, row.editSequence, row.name, row.recordType, row.recordId], ["customer", "name", "171", "Riverbend", "StoreTestCustomer", "1"]);
+      await connection.link(customer, { qbKind: "customer", qbId: "80000001-1", editSequence: "171", name: "Riverbend" });
+      assert.strictEqual(await connection.qbIdFor(customer, { qbKind: "customer" }), "80000001-1");
+      const row = await connection.quickbooksRecord("80000001-1", { qbKind: "customer" });
+      assert.deepStrictEqual([row.qbKind, row.list, row.editSequence, row.name, row.recordType, row.recordId], ["customer", "name", "171", "Riverbend", "StoreTestCustomer", "1"]);
     });
 
     it("replaces a record's id for a kind, moves an id between records, and keeps connections apart", async () => {
@@ -907,14 +907,14 @@ function storeTests(makeStore, options) {
       const second = await connectionOn(store, { ownerId: "2" });
       const a = new StoreTestCustomer(1);
       const b = new StoreTestCustomer(2);
-      await connection.link(a, { kind: "customer", qbId: "Q1" });
-      await connection.link(a, { kind: "customer", qbId: "Q2" });
-      assert.strictEqual(await connection.qbIdFor(a, { kind: "customer" }), "Q2");
-      await connection.link(b, { kind: "customer", qbId: "Q2" });
-      assert.strictEqual(await connection.qbIdFor(a, { kind: "customer" }), null);
-      assert.strictEqual(await connection.qbIdFor(b, { kind: "customer" }), "Q2");
-      await second.link(a, { kind: "customer", qbId: "Q2" });
-      assert.strictEqual(await second.qbIdFor(a, { kind: "customer" }), "Q2");
+      await connection.link(a, { qbKind: "customer", qbId: "Q1" });
+      await connection.link(a, { qbKind: "customer", qbId: "Q2" });
+      assert.strictEqual(await connection.qbIdFor(a, { qbKind: "customer" }), "Q2");
+      await connection.link(b, { qbKind: "customer", qbId: "Q2" });
+      assert.strictEqual(await connection.qbIdFor(a, { qbKind: "customer" }), null);
+      assert.strictEqual(await connection.qbIdFor(b, { qbKind: "customer" }), "Q2");
+      await second.link(a, { qbKind: "customer", qbId: "Q2" });
+      assert.strictEqual(await second.qbIdFor(a, { qbKind: "customer" }), "Q2");
       assert.strictEqual((await store.findQuickbooksRecords({ connectionId: connection.id })).length, 1);
     });
 
@@ -923,14 +923,14 @@ function storeTests(makeStore, options) {
       const connection = await connectionOn(store);
       const item = new StoreTestItem(5);
       const contact = new StoreTestCustomer(1);
-      await connection.link(item, { kind: "item_service", qbId: "I1" });
-      assert.strictEqual(await connection.qbIdFor(item, { kind: "item" }), "I1");
-      assert.strictEqual(await connection.qbIdFor(item, { kind: "item_non_inventory" }), "I1");
-      await connection.link(item, { kind: "item_non_inventory", qbId: "I1" });
-      assert.strictEqual((await connection.quickbooksRecord("I1")).kind, "item_non_inventory");
-      await connection.link(contact, { kind: "customer", qbId: "N1" });
-      assert.strictEqual(await connection.qbIdFor(contact, { kind: "vendor" }), null);
-      await connection.link(contact, { kind: "account", qbId: "N1" });
+      await connection.link(item, { qbKind: "item_service", qbId: "I1" });
+      assert.strictEqual(await connection.qbIdFor(item, { qbKind: "item" }), "I1");
+      assert.strictEqual(await connection.qbIdFor(item, { qbKind: "item_non_inventory" }), "I1");
+      await connection.link(item, { qbKind: "item_non_inventory", qbId: "I1" });
+      assert.strictEqual((await connection.quickbooksRecord("I1")).qbKind, "item_non_inventory");
+      await connection.link(contact, { qbKind: "customer", qbId: "N1" });
+      assert.strictEqual(await connection.qbIdFor(contact, { qbKind: "vendor" }), null);
+      await connection.link(contact, { qbKind: "account", qbId: "N1" });
       await assert.rejects(connection.quickbooksRecord("N1"), /more than one kind \(account, customer\)/);
     });
   });

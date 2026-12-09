@@ -491,10 +491,10 @@ migrations. Rows are camelCase in JavaScript (`STORE_COLUMNS` maps each field to
 | `latestRun(recordType, recordId, operation, { connectionId })` | a record's newest run of an operation (on that connection, with `connectionId`), or `null` |
 | `withRunLock(id, fn)` | as `withConnectionLock`, for a run |
 | `once(runId, deliveryId, fn)` | runs `fn` unless the run has taken that delivery id (`qube_notifications`), in the same transaction, and answers whether it ran |
-| `findQuickbooksRecords(where, { limit, lock })` | `qube_quickbooks_records` rows by `connectionId` and any of `id`, `kind`, `list`, `qbId`, `recordType`, `recordId`, in id order; `where.state` (`LINK_STATES`) narrows to `"current"` (`stale_since`, `missing_since` and `review_since` all `NULL`), `"stale"`, `"missing"` or `"review"` (that column not `NULL`) |
+| `findQuickbooksRecords(where, { limit, lock })` | `qube_quickbooks_records` rows by `connectionId` and any of `id`, `qbKind`, `list`, `qbId`, `recordType`, `recordId`, in id order; `where.state` (`LINK_STATES`) narrows to `"current"` (`stale_since`, `missing_since` and `review_since` all `NULL`), `"stale"`, `"missing"` or `"review"` (that column not `NULL`) |
 | `createQuickbooksRecord(fields)` / `updateQuickbooksRecord(id, changes)` / `deleteQuickbooksRecord(id)` | |
 | `updateQuickbooksRecords(where, changes)` | writes `changes` to every row `where` matches (as `findQuickbooksRecords` takes it), and answers how many |
-| `countQuickbooksRecords(where)` / `quickbooksRecordKinds(where)` | how many rows `where` matches; their distinct kinds (`SELECT COUNT(*)`, `SELECT DISTINCT kind`), so a link check never loads every stale row |
+| `countQuickbooksRecords(where)` / `quickbooksRecordKinds(where)` | how many rows `where` matches; their distinct `qbKind`s (`SELECT COUNT(*)`, `SELECT DISTINCT qb_kind`), so a link check never loads every stale row |
 | `deleteConnection(id)` | deletes the connection's runs (their notifications cascade), requests (their deliveries cascade), QuickBooks ids and sync marks, then the row; the kit calls it in a transaction |
 | `hasWorkGoing(connectionId, { endedStates, ignoringOperationPrefix })` | whether the connection has a run whose `state` isn't one of `endedStates`, or a request with no `endedAt` (one whose `operation` starts with `ignoringOperationPrefix`, the kit's own link checks, aside) |
 | `recentRequests({ connectionId, operation, since, limit })` | the connection's requests of `operation` made at or after `since` when given, newest first (id descending), at most `limit` (a link check's recent tries) |
@@ -566,6 +566,15 @@ was onboarding's only type before); a standard one is corrected by its next even
 write `datetime(6)` for `timestamp` and `varchar(255)` for a `varchar` with no length, and say `NULL`
 on the timestamp columns (`ADD COLUMN stale_since datetime(6) NULL`): with
 `explicit_defaults_for_timestamp` off, MySQL makes an unqualified timestamp column `NOT NULL`.
+
+**Upgrading past 0.4.** A link's QuickBooks record kind is `qbKind` in JavaScript and `qb_kind` in
+`qube_quickbooks_records` (it was `kind`), as in qube_rails. Rename the column before the new
+version serves traffic; the rename keeps the rows and the unique index on them (PostgreSQL, MySQL
+8.0+ and SQLite 3.25+), and your store maps `qbKind` to it (`STORE_COLUMNS` has it):
+
+```sql
+ALTER TABLE qube_quickbooks_records RENAME COLUMN kind TO qb_kind;
+```
 
 
 
@@ -909,7 +918,7 @@ didn't ask for or an odd shape settles nothing and fails the check (`state` `fai
 check queued before the last change settles nothing. A failed check is asked again on the
 connection's next event, by `connection.checkStaleLinks()`, or when your app sends one of its
 records, until the rules above give up on it. After
-each batch your class's `linksChecked({ kind, found, relinked, review, missing, staleLeft })` runs
+each batch your class's `linksChecked({ qbKind, found, relinked, review, missing, staleLeft })` runs
 (it logs by default); `staleLeft` is 0 once every check is done. `connection.checkStaleLinks()`
 starts the checks again by hand.
 
@@ -924,7 +933,7 @@ async companyFileChanged(event) {
   await mailer.finishQuickbooksSetup(await this.owner(), this.connection); // ask them to finish the setup
 }
 
-async linksChecked({ kind, review, missing, staleLeft }) {
+async linksChecked({ qbKind, review, missing, staleLeft }) {
   for (const { link, record, oldName, newName } of review) await Reviews.create({ linkId: link.id, record, oldName, newName });
   // missing: not in the new file. Check a missing transaction before it's sent again.
 }
@@ -950,18 +959,19 @@ review. The words are the messages' `connection.review_links.intro`, `.renamed`,
 Every ListID and TxnID your app learns is kept against its connection and its list family.
 QuickBooks gives out ListIDs from one counter per family, so an id is unique only within its family
 of one company file: customers, vendors, employees and other names share one, every item type
-shares another, each other list (accounts, classes, terms...) has its own (`familyFor(kind)`).
+shares another, each other list (accounts, classes, terms...) has its own (`familyFor(qbKind)`).
 TxnIDs are kept per transaction type.
 
 ```js
-await connection.link(customer, { kind: "customer", qbId: listId, editSequence: "171", name: "Riverbend Electric" });
-await connection.qbIdFor(customer, { kind: "customer" });     // "80000001-1738310400", or null
-await connection.findLinked(listId, { kind: "customer" });    // your Customer (findRecord), or null
-await connection.findLinked(entityRefListId);                 // any family; throws if the id is in several
-await connection.quickbooksRecord(listId, { kind: "item" });  // the row, with kind, editSequence and name
+await connection.link(customer, { qbKind: "customer", qbId: listId, editSequence: "171", name: "Riverbend Electric" });
+await connection.qbIdFor(customer, { qbKind: "customer" });     // "80000001-1738310400", or null
+await connection.findLinked(listId, { qbKind: "customer" });    // your Customer (findRecord), or null
+await connection.findLinked(entityRefListId);                   // any family; throws if the id is in several
+await connection.quickbooksRecord(listId, { qbKind: "item" });  // the row, with qbKind, editSequence and name
 ```
 
-A record has one id per kind on a connection; linking it again replaces it. One contact can be
+`qbKind` is the QuickBooks record kind (`"customer"`, `"invoice"`, `"item_service"`, or a family
+such as `"item"`). A record has one id per kind on a connection; linking it again replaces it. One contact can be
 linked as a customer and as a vendor. An id already linked in that family to another of your
 records moves to this one, and that's logged; linked again with another kind of the same family
 (an item converted from service to non-inventory), the row's kind changes. `qbIdFor` finds an item
@@ -988,7 +998,7 @@ class CreateInvoice extends Operation {
   async input() {
     const lines = await Promise.all(
       this.record.lines.map(async (line) => ({
-        item_ref: await this.quickbooksRef(line.item, { kind: "item", name: get(line, "item", "name") }),
+        item_ref: await this.quickbooksRef(line.item, { qbKind: "item", name: get(line, "item", "name") }),
         amount: line.total,
       }))
     );
@@ -996,7 +1006,7 @@ class CreateInvoice extends Operation {
       operation: "invoice.create",
       params: {
         // Its ListID on this connection when it's linked, otherwise its name.
-        customer_ref: await this.quickbooksRef(this.record.customer, { kind: "customer", name: get(this.record, "customer", "name") }),
+        customer_ref: await this.quickbooksRef(this.record.customer, { qbKind: "customer", name: get(this.record, "customer", "name") }),
         ref_number: this.record.number,
         invoice_line_add: lines,
       },
@@ -1018,7 +1028,7 @@ class CreateInvoice extends Operation {
     if (event.outcome !== "added") return;
 
     const txn = (event.output && event.output.record) || {};
-    await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id, editSequence: txn.edit_sequence, name: txn.ref_number });
+    await this.connection.link(this.record, { qbKind: "invoice", qbId: txn.txn_id, editSequence: txn.edit_sequence, name: txn.ref_number });
     await this.record.update({ status: "sent" });
   }
 
@@ -1119,7 +1129,7 @@ class FindCustomer extends PlainRequest {
   // Each answered page: event.responseJson.data, event.page.
   async answered(event) {
     const [found] = [].concat((event.responseJson && event.responseJson.data) || []);
-    if (found) await this.connection.link(this.record, { kind: "customer", qbId: found.list_id, name: found.full_name });
+    if (found) await this.connection.link(this.record, { qbKind: "customer", qbId: found.list_id, name: found.full_name });
   }
 
   // Every page 1..N is in. Optional.
