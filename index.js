@@ -5,7 +5,7 @@
 
 const crypto = require("crypto");
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const SIGNATURE_HEADER = "X-QUBE-Signature";
 const DEFAULT_TOLERANCE = 300;
 const REASONS = Object.freeze(["missing", "malformed", "stale", "mismatch"]);

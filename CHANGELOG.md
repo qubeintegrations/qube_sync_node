@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Changed
 
 - A QuickBooks record kind is `qbKind` in every kit API, and `qb_kind` in the store, as in
