@@ -89,7 +89,7 @@ async function renderReviewLinks(connection, options) {
   for (const link of links) {
     const found = link.recordType ? await settings().findRecord(link.recordType, link.recordId) : null;
     const record = found === undefined ? null : found;
-    const words = typeof opts.label === "function" && record ? opts.label(record) : link.recordType || humanize(link.kind);
+    const words = typeof opts.label === "function" && record ? opts.label(record) : link.recordType || humanize(link.qbKind);
     const text = ctx.t("connection.review_links.renamed", { record: words, old_name: link.name || "", new_name: link.reviewName || "" });
     const at = `${base}/${encodeURIComponent(String(link.id))}`;
     html.push(

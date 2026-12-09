@@ -196,7 +196,7 @@ export interface NewQueuedRequest {
 export interface QuickbooksRecordRow {
   id: RowId;
   connectionId: RowId;
-  kind: string;
+  qbKind: string;
   list: string;
   qbId: string;
   editSequence: string | null;
@@ -247,7 +247,7 @@ export interface NewRun {
 
 export interface NewQuickbooksRecord {
   connectionId: RowId;
-  kind: string;
+  qbKind: string;
   list: string;
   qbId: string;
   editSequence?: string | null;
@@ -263,7 +263,7 @@ export interface NewQuickbooksRecord {
 /** Which QuickBooks records: connectionId and any of the others, each matched exactly (null matches null). */
 export interface QuickbooksRecordWhere {
   connectionId: RowId;
-  kind?: string;
+  qbKind?: string;
   list?: string;
   qbId?: string;
   recordType?: string | null;
@@ -374,7 +374,7 @@ export declare const STORE_COLUMNS: Readonly<
 /** Where schema.sql is (also qubesync/kit/schema.sql). */
 export declare const SCHEMA_PATH: string;
 /** The list family a kind's ids are unique within: "name", "item", or the kind itself. */
-export declare function familyFor(kind: string | null | undefined): string;
+export declare function familyFor(qbKind: string | null | undefined): string;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -560,7 +560,7 @@ export declare function recordKey(record: QubeRecord): [string, string];
 
 export interface LinkOptions {
   /** customer, vendor, item_service, invoice... */
-  kind: string;
+  qbKind: string;
   /** The ListID or TxnID. */
   qbId: string | number | null | undefined;
   editSequence?: string | number | null;
@@ -687,11 +687,11 @@ export declare class Connection implements ConnectionRow {
   /** QuBe Sync has made it, set up or not: offer "Set up QuickBooks again". */
   setUpAgain(): boolean;
   /** record's QuickBooks id for kind, else its one link in the kind's family (never across the name family), or null. */
-  qbIdFor(record: QubeRecord, options: { kind: string }): Promise<string | null>;
+  qbIdFor(record: QubeRecord, options: { qbKind: string }): Promise<string | null>;
   /** Your record linked to that QuickBooks id (through findRecord), or null; without a kind, throws when the id is in two families. */
-  findLinked<R = any>(qbId: string, options?: { kind?: string | null }): Promise<R | null>;
+  findLinked<R = any>(qbId: string, options?: { qbKind?: string | null }): Promise<R | null>;
   /** The row for that QuickBooks id, or null; without a kind, throws when the id is in two families. */
-  quickbooksRecord(qbId: string, options?: { kind?: string | null }): Promise<QuickbooksRecordRow | null>;
+  quickbooksRecord(qbId: string, options?: { qbKind?: string | null }): Promise<QuickbooksRecordRow | null>;
 }
 
 /** One workflow run: a qube_runs row with what it means, and its connection. */
@@ -800,7 +800,7 @@ export declare class SyncStatus {
 // Bases
 
 export interface QuickbooksRefOptions {
-  kind: string;
+  qbKind: string;
   name?: string | null;
 }
 
@@ -872,7 +872,7 @@ export declare class Operation<R extends QubeRecord = QubeRecord> {
 
 /** What ConnectionEvents#linksChecked gets after each batch of a link check. */
 export interface LinksChecked {
-  kind: string;
+  qbKind: string;
   /** relinked + review. */
   found: number;
   /** Found with the same name (or kept without one): current again. */
@@ -999,17 +999,17 @@ export declare class LinkCheck extends PlainRequest<Connection> {
   /** Failed checks of a kind since the last company file change before its links are kept as missing. */
   static MAX_ATTEMPTS: number;
   static FAILED_STATES: readonly string[];
-  static giveUpIfExhausted(connection: Connection, kind: string): Promise<boolean>;
-  static keepMissing(connection: Connection, kind: string): Promise<void>;
-  static kind: string;
+  static giveUpIfExhausted(connection: Connection, qbKind: string): Promise<boolean>;
+  static keepMissing(connection: Connection, qbKind: string): Promise<void>;
+  static qbKind: string;
   /** "list_id" or "txn_id": what kind's query looks records up by (the operations index's idParam), or null. */
-  static idParam(kind: string): "list_id" | "txn_id" | null;
+  static idParam(qbKind: string): "list_id" | "txn_id" | null;
   /** Refusals QuBe Sync will give again for a check: 400, 404 and 422. */
   static LASTING_REFUSALS: readonly number[];
   static start(connection: Connection): Promise<QueuedRequest[]>;
-  static revive(connection: Connection, kinds: readonly string[]): Promise<void>;
+  static revive(connection: Connection, qbKinds: readonly string[]): Promise<void>;
   /** The check class for one kind. */
-  static for(kind: string): typeof LinkCheck;
+  static for(qbKind: string): typeof LinkCheck;
   static forSlug(slug: string): typeof LinkCheck | null;
 }
 

@@ -51,9 +51,9 @@ describe("kit: disconnectQuickbooks", () => {
     await store().once(run.id, "d-1", async () => {});
     const request = await makeRequest(invoice, connection, { endedAt: new Date(), state: "response_received" });
     await store().takeRequestDelivery(request.id, "pr-1:response_received", { page: 1, state: "response_received" });
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     await store().advanceSyncMark(connection.id, "add_transaction", new Date());
-    await other.link(invoice, { kind: "invoice", qbId: "T1" });
+    await other.link(invoice, { qbKind: "invoice", qbId: "T1" });
     answer({ status: 204 });
 
     const result = await kit.disconnectQuickbooks({ request: { account }, id: String(connection.id) });
@@ -68,7 +68,7 @@ describe("kit: disconnectQuickbooks", () => {
     assert.deepStrictEqual(await store().findQuickbooksRecords({ connectionId: connection.id }), []);
     assert.strictEqual(await store().getSyncMark(connection.id, "add_transaction"), null);
     // Another connection keeps its own.
-    assert.strictEqual(await other.qbIdFor(invoice, { kind: "invoice" }), "T1");
+    assert.strictEqual(await other.qbIdFor(invoice, { qbKind: "invoice" }), "T1");
   });
 
   it("counts a connection QuBe Sync no longer has (404) as gone", async () => {
@@ -144,11 +144,11 @@ describe("kit: disconnectQuickbooks", () => {
     }
     reset({ connectionEvents: Broken });
     const { account, connection, invoice } = await fixtures();
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     answer({ status: 204 });
     await assert.rejects(kit.disconnectQuickbooks({ request: { account }, id: connection.id }), /app rows/);
     assert.ok(await store().getConnection(connection.id));
-    assert.strictEqual(await connection.qbIdFor(invoice, { kind: "invoice" }), "T1");
+    assert.strictEqual(await connection.qbIdFor(invoice, { qbKind: "invoice" }), "T1");
   });
 
   it("answers 404 for another account's connection or one that isn't there, and 401 with no account", async () => {
@@ -218,7 +218,7 @@ describe("kit: pruneRuns", () => {
     const oldRequest = await makeRequest(invoice, connection, { state: "response_received", endedAt: now });
     await store().takeRequestDelivery(oldRequest.id, "pr-1:response_received", { page: 1, state: "response_received" });
     const goingRequest = await makeRequest(invoice, connection, { state: "retryable" });
-    await connection.link(invoice, { kind: "invoice", qbId: "T1" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
     await store().advanceSyncMark(connection.id, "add_transaction", now);
 
     assert.deepStrictEqual(await kit.pruneRuns({ now: later }), { runs: 2, requests: 1 });
@@ -231,7 +231,7 @@ describe("kit: pruneRuns", () => {
     assert.strictEqual(await store().getRequest(oldRequest.id), null);
     assert.deepStrictEqual(await store().findRequestDeliveries(oldRequest.id), []);
     assert.ok(await store().getRequest(goingRequest.id));
-    assert.strictEqual(await connection.qbIdFor(invoice, { kind: "invoice" }), "T1");
+    assert.strictEqual(await connection.qbIdFor(invoice, { qbKind: "invoice" }), "T1");
     assert.ok(await connection.lastSyncedAt("add_transaction"));
   });
 

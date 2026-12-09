@@ -77,7 +77,7 @@ describe("kit: a late run event from the old company file", () => {
     assert.strictEqual(await connection.lastSyncedAt("add_transaction"), null);
     const fresh = await kit.Connection.get(connection.id);
     assert.strictEqual((await fresh.staleLinks({ qbId: "T-OLD" })).length, 1);
-    assert.strictEqual(await fresh.qbIdFor(invoice, { kind: "invoice" }), null);
+    assert.strictEqual(await fresh.qbIdFor(invoice, { qbKind: "invoice" }), null);
     assert.strictEqual(calledTimes("GET", INVOICES), 1);
     assert.match(loggedText(), /was started before its connection's company file changed/);
   });
@@ -99,21 +99,21 @@ describe("kit: a late run event from the old company file", () => {
     const { connection, invoice } = await setup();
     const run = await makeRun(invoice, connection);
     const after = await switchFile(connection);
-    await after.link(invoice, { kind: "invoice", qbId: "T-NEWER", name: "1001" }); // a newer run's
+    await after.link(invoice, { qbKind: "invoice", qbId: "T-NEWER", name: "1001" }); // a newer run's
     await deliver(run, completedBody(run));
-    assert.strictEqual(await after.qbIdFor(invoice, { kind: "invoice" }), "T-NEWER");
+    assert.strictEqual(await after.qbIdFor(invoice, { qbKind: "invoice" }), "T-NEWER");
     assert.deepStrictEqual(await rows(connection, { qbId: "T-OLD" }), []);
   });
 
   it("leaves a stale link stale rather than making the old file's id current", async () => {
     const { connection, invoice } = await setup();
-    await connection.link(invoice, { kind: "invoice", qbId: "T-OLD", name: "1001" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T-OLD", name: "1001" });
     const run = await makeRun(invoice, connection);
     travel(SECOND);
     const pending = await connectionEvent(connection, "connection.company_file_changed", { revision: 5 }); // stays pending: no check yet
     await deliver(run, completedBody(run));
     assert.strictEqual((await pending.staleLinks({ qbId: "T-OLD" })).length, 1);
-    assert.strictEqual(await pending.qbIdFor(invoice, { kind: "invoice" }), null);
+    assert.strictEqual(await pending.qbIdFor(invoice, { qbKind: "invoice" }), null);
   });
 
   it("keeps links stale through linkReferences in the run's real handler, and through another copy of the connection", async () => {
@@ -122,7 +122,7 @@ describe("kit: a late run event from the old company file", () => {
       async ended(event) {
         const customer = [...tables.Customer.rows.values()].find((c) => c.name === "Riverbend Electric");
         await this.linkReferences(event, () => customer);
-        await (await kit.Connection.get(this.connection.id)).link(customer, { kind: "customer", qbId: "80-ELSEWHERE" });
+        await (await kit.Connection.get(this.connection.id)).link(customer, { qbKind: "customer", qbId: "80-ELSEWHERE" });
       }
     }
     const { connection, invoice } = await setup({ operations: { create_invoice: CreateInvoice, find_customer: FindCustomer, linker: Linker } });
@@ -131,7 +131,7 @@ describe("kit: a late run event from the old company file", () => {
     await switchFile(connection);
     await deliver(old, completedBody(old, { refs: { customer_ref: { list_id: "80-OLD", type: "customer" } } }));
     assert.strictEqual((await kit.Run.get(old.id)).state, "completed");
-    const customerRows = (await rows(connection, { kind: "customer" })).filter((r) => ["80-OLD", "80-ELSEWHERE"].includes(r.qbId));
+    const customerRows = (await rows(connection, { qbKind: "customer" })).filter((r) => ["80-OLD", "80-ELSEWHERE"].includes(r.qbId));
     assert.strictEqual(customerRows.length, 1); // one customer link
     assert.ok(customerRows.every((r) => r.staleSince instanceof Date));
   });
@@ -142,7 +142,7 @@ describe("kit: a late run event from the old company file", () => {
     const run = await makeRun(invoice, after);
     await deliver(run, completedBody(run));
     assert.strictEqual((await after.lastSyncedAt("add_transaction")).getTime(), run.createdAt.getTime());
-    assert.strictEqual(await after.qbIdFor(invoice, { kind: "invoice" }), "T-OLD");
+    assert.strictEqual(await after.qbIdFor(invoice, { qbKind: "invoice" }), "T-OLD");
   });
 });
 
@@ -155,12 +155,12 @@ describe("kit: a late request answer from the old company file", () => {
     const linked = [];
     class Linker extends FindCustomer {
       async answered() {
-        linked.push(await this.connection.link(this.record, { kind: "customer", qbId: "80-OLD" }));
+        linked.push(await this.connection.link(this.record, { qbKind: "customer", qbId: "80-OLD" }));
       }
     }
     await new Linker(customer, await kit.QueuedRequest.get(row.id)).handle(require("../index.js").parse(vectorBody("request: an answer", { id: "req-q-1" })));
     assert.deepStrictEqual(linked.map((l) => l.staleSince instanceof Date), [true]);
-    assert.strictEqual(await (await kit.Connection.get(connection.id)).qbIdFor(customer, { kind: "customer" }), null);
+    assert.strictEqual(await (await kit.Connection.get(connection.id)).qbIdFor(customer, { qbKind: "customer" }), null);
   });
 });
 
@@ -261,7 +261,7 @@ describe("kit: starting a record whose last run is from before the change", () =
 
   it("cancels a live old run even while its record's links are being checked", async () => {
     const { connection, invoice } = await setup();
-    await connection.link(invoice, { kind: "invoice", qbId: "T-1", name: "1001" });
+    await connection.link(invoice, { qbKind: "invoice", qbId: "T-1", name: "1001" });
     const old = await confirmedOld(invoice, connection);
     route({ [`GET ${INVOICES}`]: data({ id: "check-q-1", state: "queued" }, 202), [`POST ${RUNS}/run-q-old/cancel`]: runAnswer("cancelled") });
     const after = await switchFile(connection);
@@ -375,9 +375,9 @@ describe("kit: old-file windows and holds", () => {
       static slug = "leaver";
       async ended() {
         const customer = [...tables.Customer.rows.values()][0];
-        await this.connection.link(customer, { kind: "customer", qbId: "80-HELD" });
+        await this.connection.link(customer, { qbKind: "customer", qbId: "80-HELD" });
         const { id } = this.connection;
-        later = new Promise((resolve) => setTimeout(async () => resolve(await (await kit.Connection.get(id)).link(tables.Invoice.add({ number: "9" }), { kind: "invoice", qbId: "T-LATER" })), 30));
+        later = new Promise((resolve) => setTimeout(async () => resolve(await (await kit.Connection.get(id)).link(tables.Invoice.add({ number: "9" }), { qbKind: "invoice", qbId: "T-LATER" })), 30));
       }
     }
     const { connection, invoice } = await setup({ operations: { create_invoice: CreateInvoice, find_customer: FindCustomer, leaver: Leaver } });

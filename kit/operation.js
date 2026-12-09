@@ -32,7 +32,7 @@ const RUN_EVENT_FIELDS = Object.freeze(["state", "outcome", "error", "cancelReas
 //
 //     async ended(event) {
 //       const txn = (event.output && event.output.record) || {};
-//       await this.connection.link(this.record, { kind: "invoice", qbId: txn.txn_id,
+//       await this.connection.link(this.record, { qbKind: "invoice", qbId: txn.txn_id,
 //                                                 editSequence: txn.edit_sequence, name: txn.ref_number });
 //     }
 //   }
@@ -43,7 +43,7 @@ const RUN_EVENT_FIELDS = Object.freeze(["state", "outcome", "error", "cancelReas
 // QUBE_WEBHOOK_URL/runs/<run id>, so the job hands each event back to the same class with the
 // record, the run and its connection found again. Your record's table needs no QuBe columns: the
 // run keeps its reference, revision, state and question, and the QuickBooks ids an ending carries
-// go on the connection (connection.link), keyed by kind.
+// go on the connection (connection.link), keyed by qbKind.
 class Operation {
   // Starts the operation's run for record on connection (one with a qubeId) and resolves to the
   // run, written first ("starting") with a new reference and its input. While the record's last
@@ -312,9 +312,9 @@ class Operation {
   // How the input refers to one of your records in QuickBooks: { list_id } when it's linked on
   // this run's connection (connection.qbIdFor), else { full_name: name }, or null when there's
   // neither. Refer by id where you can: a name can match another record, or none after a rename.
-  //   customer_ref: await this.quickbooksRef(this.record.customer, { kind: "customer", name: get(this.record, "customer", "name") })
-  async quickbooksRef(appRecord, { kind, name = null } = {}) {
-    const listId = appRecord === null || appRecord === undefined ? null : await this.connection.qbIdFor(appRecord, { kind });
+  //   customer_ref: await this.quickbooksRef(this.record.customer, { qbKind: "customer", name: get(this.record, "customer", "name") })
+  async quickbooksRef(appRecord, { qbKind, name = null } = {}) {
+    const listId = appRecord === null || appRecord === undefined ? null : await this.connection.qbIdFor(appRecord, { qbKind });
     if (listId) return { list_id: listId };
     if (blank(name)) return null;
 
@@ -335,8 +335,8 @@ class Operation {
       const appRecord = await recordFor(path, entry);
       if (appRecord === null || appRecord === undefined) continue;
 
-      const kind = blank(entry.type) ? entry.kind : entry.type;
-      const row = await this.connection.link(appRecord, { kind, qbId: entry.list_id, editSequence: entry.edit_sequence, name: entry.full_name });
+      const qbKind = blank(entry.type) ? entry.kind : entry.type;
+      const row = await this.connection.link(appRecord, { qbKind, qbId: entry.list_id, editSequence: entry.edit_sequence, name: entry.full_name });
       if (row) linked.push(row); // nothing inside holdingLinks
     }
     return linked;

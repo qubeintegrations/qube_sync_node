@@ -59,8 +59,8 @@ function answerQueues(count = 6) {
   answer(...Array.from({ length: count }, (_, n) => data({ id: `check-q-${n + 1}`, state: "queued" }, 202)));
 }
 
-async function link(connection, record, kind, qbId, fields = {}) {
-  return connection.link(record, { kind, qbId, ...fields });
+async function link(connection, record, qbKind, qbId, fields = {}) {
+  return connection.link(record, { qbKind, qbId, ...fields });
 }
 
 async function find(connection, qbId) {
@@ -146,8 +146,8 @@ describe("kit: LinkCheck answers", () => {
       { ...RIVERBEND, full_name: " riverbend  ELECTRIC" },
       { list_id: "80000025-1760999991", full_name: "Northwind Builders", edit_sequence: "888" },
     ]);
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
-    const northwind = await connection.quickbooksRecord("80000025-1760999991", { kind: "customer" });
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
+    const northwind = await connection.quickbooksRecord("80000025-1760999991", { qbKind: "customer" });
     assert.deepStrictEqual([northwind.editSequence, northwind.name], ["888", "Northwind Builders"]);
     assert.deepStrictEqual(calls, [["linksChecked", "customer", 2, ["80000024-1760999990", "80000025-1760999991"], [], [], 1]]);
   });
@@ -160,9 +160,9 @@ describe("kit: LinkCheck answers", () => {
     const held = await find(connection, "80000025-1760999991");
     assert.deepStrictEqual([held.reviewName, held.name], ["Northwind Ltd", "Northwind Builders"]);
     assert.ok(held.reviewSince instanceof Date);
-    assert.strictEqual(await connection.qbIdFor(northwind, { kind: "customer" }), null);
-    assert.strictEqual(await connection.findLinked("80000025-1760999991", { kind: "customer" }), null);
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(northwind, { qbKind: "customer" }), null);
+    assert.strictEqual(await connection.findLinked("80000025-1760999991", { qbKind: "customer" }), null);
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
     assert.deepStrictEqual(calls, [["linksChecked", "customer", 2, ["80000024-1760999990"], [[northwind.id, "Northwind Builders", "Northwind Ltd"]], [], 1]]);
     await assert.rejects(FindCustomer.queue(northwind, connection), (err) => err instanceof kit.LinkNeedsReview && /confirmLink or rejectLink/.test(err.message));
     await assert.rejects(FindCustomer.queue(northwind, connection), kit.NotReady);
@@ -175,13 +175,13 @@ describe("kit: LinkCheck answers", () => {
     const [riverbendLink, northwindLink] = await connection.reviewLinks();
 
     await connection.confirmLink(riverbendLink);
-    const confirmed = await connection.quickbooksRecord("80000024-1760999990", { kind: "customer" });
+    const confirmed = await connection.quickbooksRecord("80000024-1760999990", { qbKind: "customer" });
     assert.deepStrictEqual([confirmed.name, confirmed.editSequence, confirmed.reviewName], ["Riverbend Electric Co", "777", null]);
     assert.strictEqual(await connection.linkUnderReview(riverbend), false);
 
     await connection.rejectLink(northwindLink.id);
     assert.ok((await find(connection, "80000025-1760999991")).missingSince instanceof Date);
-    assert.strictEqual(await connection.qbIdFor(northwind, { kind: "customer" }), null);
+    assert.strictEqual(await connection.qbIdFor(northwind, { qbKind: "customer" }), null);
     assert.strictEqual(await connection.linkUnderReview(northwind), false);
 
     await assert.rejects(connection.confirmLink(northwindLink), /isn't under review/);
@@ -193,7 +193,7 @@ describe("kit: LinkCheck answers", () => {
     await kit.settings().store.updateQuickbooksRecord(kept.id, { name: null });
     const [row] = await checks("customer");
     await answerCheck(row, [{ ...RIVERBEND, full_name: "Anything" }, { list_id: "80000025-1760999991", full_name: "Northwind Ltd" }]);
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
     assert.ok((await find(connection, "80000025-1760999991")).reviewSince instanceof Date);
 
     await runEvent(connection, "connection.company_file_changed", { revision: 7 });
@@ -210,7 +210,7 @@ describe("kit: LinkCheck answers", () => {
     const missing = await find(connection, "1A-1760999990");
     assert.ok(missing.missingSince instanceof Date);
     assert.strictEqual(missing.staleSince, null);
-    assert.strictEqual(await connection.qbIdFor(invoice, { kind: "invoice" }), null);
+    assert.strictEqual(await connection.qbIdFor(invoice, { qbKind: "invoice" }), null);
     assert.strictEqual(await connection.checkingLink(invoice), false);
     assert.deepStrictEqual(calls, [["linksChecked", "invoice", 0, [], [], [String(invoice.id)], 2]]);
 
@@ -230,9 +230,9 @@ describe("kit: LinkCheck answers", () => {
     await runEvent(connection, "connection.connected", { revision: 8 });
     const latest = (await checks("customer")).pop();
     await answerCheck(latest, [RIVERBEND, { list_id: "80000025-1760999991", full_name: "Northwind Builders" }]);
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
-    assert.strictEqual(await connection.qbIdFor(northwind, { kind: "customer" }), "80000025-1760999991");
-    assert.deepStrictEqual(await connection.missingLinks({ kind: "customer" }), []);
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(northwind, { qbKind: "customer" }), "80000025-1760999991");
+    assert.deepStrictEqual(await connection.missingLinks({ qbKind: "customer" }), []);
   });
 
   // QuickBooks, 2026-11-27: a 500 warning names only the first missing id, and every id it has still
@@ -240,7 +240,7 @@ describe("kit: LinkCheck answers", () => {
   it("keeps the ids a 500 answer returns and calls the rest missing, in one request", async () => {
     const { connection, riverbend } = await checking();
     await answerCheck((await checks("customer"))[0], [RIVERBEND], { warning: true });
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
     assert.ok((await find(connection, "80000025-1760999991")).missingSince instanceof Date);
     assert.strictEqual((await checks("customer")).length, 1); // nothing stale left of the kind
   });
@@ -248,8 +248,8 @@ describe("kit: LinkCheck answers", () => {
   it("calls every id missing when a 500 answer returns none of them", async () => {
     const { connection } = await checking();
     await answerCheck((await checks("customer"))[0], [], { warning: true });
-    assert.deepStrictEqual(await connection.staleLinks({ kind: "customer" }), []);
-    assert.deepStrictEqual((await connection.missingLinks({ kind: "customer" })).map((l) => l.qbId).sort(), ["80000024-1760999990", "80000025-1760999991"]);
+    assert.deepStrictEqual(await connection.staleLinks({ qbKind: "customer" }), []);
+    assert.deepStrictEqual((await connection.missingLinks({ qbKind: "customer" })).map((l) => l.qbId).sort(), ["80000024-1760999990", "80000025-1760999991"]);
   });
 
   it("settles nothing from an answer with a row it didn't ask for, or an odd shape", async () => {
@@ -258,7 +258,7 @@ describe("kit: LinkCheck answers", () => {
     const [row] = await checks("customer");
     await answerCheck(row, [RIVERBEND, { list_id: "8000FFFF-1", full_name: "Who" }]);
     await answerCheck(row, { list_id: "80000024-1760999990" }, { pageRequestId: "pr-odd" });
-    assert.strictEqual((await connection.staleLinks({ kind: "customer" })).length, 2);
+    assert.strictEqual((await connection.staleLinks({ qbKind: "customer" })).length, 2);
     assert.deepStrictEqual(await connection.missingLinks(), []);
     assert.deepStrictEqual(calls, []);
     assert.strictEqual((await checks("customer")).length, 1);
@@ -271,8 +271,8 @@ describe("kit: LinkCheck answers", () => {
     await link(connection, northwind, "customer", "80000099-1761000500", { name: "Northwind Builders" });
     await answerCheck(row, [RIVERBEND]);
     await answerCheck(row, [RIVERBEND]);
-    assert.strictEqual(await connection.qbIdFor(northwind, { kind: "customer" }), "80000099-1761000500");
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(northwind, { qbKind: "customer" }), "80000099-1761000500");
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
     assert.strictEqual(calls.length, 1);
   });
 
@@ -310,14 +310,14 @@ describe("kit: LinkCheck answers", () => {
     assert.ok(!fake.received.some((r) => r.path.includes("/queued-requests/"))); // ended at once, no call
 
     await answerCheck(row, [RIVERBEND]);
-    assert.strictEqual((await connection.staleLinks({ kind: "customer" })).length, 2);
+    assert.strictEqual((await connection.staleLinks({ qbKind: "customer" })).length, 2);
     assert.ok(!calls.some((call) => call[0] === "linksChecked"));
     assert.match(loggedText(), /was queued before its company file changed; nothing settled/);
 
     const all = await checks("customer");
     assert.strictEqual(all.length, 2);
     await answerCheck(all[1], [RIVERBEND]);
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
   });
 
   it("keeps a kind's links as missing, and reports them, once MAX_ATTEMPTS checks since the change have failed", async () => {
@@ -325,7 +325,7 @@ describe("kit: LinkCheck answers", () => {
     support.capture();
     for (let n = 1; n < kit.LinkCheck.MAX_ATTEMPTS; n += 1) {
       await refuseCheck((await checks("invoice")).pop());
-      assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
+      assert.strictEqual((await connection.staleLinks({ qbKind: "invoice" })).length, 1);
       answerQueues();
       await connection.checkStaleLinks(); // the next event, or a held record, asks again
     }
@@ -333,8 +333,8 @@ describe("kit: LinkCheck answers", () => {
     assert.ok(!calls.some((c) => c[0] === "linksChecked"));
 
     await refuseCheck((await checks("invoice")).pop());
-    assert.deepStrictEqual(await connection.staleLinks({ kind: "invoice" }), []);
-    assert.deepStrictEqual((await connection.missingLinks({ kind: "invoice" })).map((l) => l.qbId), ["1A-1760999990"]);
+    assert.deepStrictEqual(await connection.staleLinks({ qbKind: "invoice" }), []);
+    assert.deepStrictEqual((await connection.missingLinks({ qbKind: "invoice" })).map((l) => l.qbId), ["1A-1760999990"]);
     assert.ok(calls.some((c) => c[0] === "linksChecked" && c[1] === "invoice"));
     assert.match(loggedText(), new RegExp(`gave up on its invoice link check after ${kit.LinkCheck.MAX_ATTEMPTS}`));
     await connection.checkStaleLinks();
@@ -362,7 +362,7 @@ describe("kit: LinkCheck answers", () => {
     answerQueues();
     await runEvent(connection, "connection.connected", { revision: 8 });
     await refuseCheck((await checks("invoice")).pop());
-    assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
+    assert.strictEqual((await connection.staleLinks({ qbKind: "invoice" })).length, 1);
   });
 
   it("queues again a check that got no answer for NO_ANSWER_AFTER_MS, when a held record is sent", async () => {
@@ -449,10 +449,10 @@ describe("kit: LinkCheck answers", () => {
     await refuseCheck((await checks("invoice"))[0]); // one failed check
     for (let n = 1; n < kit.LinkCheck.MAX_ATTEMPTS; n += 1) await connection.checkStaleLinks();
     assert.deepStrictEqual((await checks("invoice")).pop().error, { error_type: "refused", status: 422 });
-    assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1); // 1 failure, 2 refusals
+    assert.strictEqual((await connection.staleLinks({ qbKind: "invoice" })).length, 1); // 1 failure, 2 refusals
 
     await connection.checkStaleLinks();
-    assert.strictEqual((await connection.missingLinks({ kind: "invoice" })).length, 1);
+    assert.strictEqual((await connection.missingLinks({ qbKind: "invoice" })).length, 1);
     assert.match(loggedText(), new RegExp(`gave up on its invoice link check after ${kit.LinkCheck.MAX_ATTEMPTS} refused queues`));
   });
 
@@ -464,7 +464,7 @@ describe("kit: LinkCheck answers", () => {
       await refuseCheck((await checks("invoice"))[0]);
       for (let n = 0; n <= kit.LinkCheck.MAX_ATTEMPTS; n += 1) await connection.checkStaleLinks().catch(() => null);
       assert.strictEqual((await checks("invoice")).filter((r) => r.state === "failed").length, kit.LinkCheck.MAX_ATTEMPTS + 1);
-      assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
+      assert.strictEqual((await connection.staleLinks({ qbKind: "invoice" })).length, 1);
       assert.doesNotMatch(loggedText(), /gave up/);
     });
   }
@@ -478,7 +478,7 @@ describe("kit: LinkCheck answers", () => {
       assert.strictEqual((await kit.settings().store.getRequest(row.id)).state, "failed");
       await answerCheck(row, [RIVERBEND, { list_id: "80000025-1760999991", full_name: "Northwind Builders" }]);
     });
-    assert.deepStrictEqual(await connection.staleLinks({ kind: "customer" }), []);
+    assert.deepStrictEqual(await connection.staleLinks({ qbKind: "customer" }), []);
     assert.strictEqual(calls.filter((c) => c[0] === "linksChecked").length, 1);
   });
 
@@ -495,11 +495,11 @@ describe("kit: LinkCheck answers", () => {
     const [first] = await checks("customer");
     answerQueues(12);
     await giveUpByNoAnswer(connection, riverbend);
-    assert.strictEqual((await connection.missingLinks({ kind: "customer" })).length, 2);
+    assert.strictEqual((await connection.missingLinks({ qbKind: "customer" })).length, 2);
 
     await answerCheck(first, [RIVERBEND]); // a late answer to the first try
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
-    assert.deepStrictEqual((await connection.missingLinks({ kind: "customer" })).map((l) => l.qbId), ["80000025-1760999991"]);
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
+    assert.deepStrictEqual((await connection.missingLinks({ qbKind: "customer" })).map((l) => l.qbId), ["80000025-1760999991"]);
   });
 
   it("gives up on a kind once MAX_ATTEMPTS checks in a row got no answer", async () => {
@@ -512,7 +512,7 @@ describe("kit: LinkCheck answers", () => {
     // The last no-answer is the third failed try: its links are kept as missing, and the record goes.
     await withClock(kit.LinkCheck.MAX_ATTEMPTS * wait, async () => (await kit.Connection.get(connection.id)).waitForLinkCheck(invoice, "it"));
     assert.ok((await checks("invoice")).every((r) => r.state === "failed"));
-    assert.strictEqual((await connection.missingLinks({ kind: "invoice" })).length, 1);
+    assert.strictEqual((await connection.missingLinks({ qbKind: "invoice" })).length, 1);
   });
 
   it("holds a link given up on and found later under another name for review, and confirming makes it current", async () => {
@@ -524,7 +524,7 @@ describe("kit: LinkCheck answers", () => {
     const [held] = await connection.reviewLinks({ qbId: "80000024-1760999990" });
     assert.deepStrictEqual([held.missingSince, held.reviewName], [null, "Riverbend Plumbing"]);
     await connection.confirmLink(held);
-    assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
   });
 
   it("reports again, and queues the next batch, when the job retries an answer whose linksChecked threw", async () => {
@@ -544,10 +544,10 @@ describe("kit: LinkCheck answers", () => {
         if (times === 1) throw new Error("mailer down");
       };
       await assert.rejects(answerCheck(row, [RIVERBEND]), /mailer down/);
-      assert.strictEqual((await connection.staleLinks({ kind: "customer" })).length, 2); // rolled back
+      assert.strictEqual((await connection.staleLinks({ qbKind: "customer" })).length, 2); // rolled back
       await answerCheck(row, [RIVERBEND]); // the job's retry
       assert.strictEqual(times, 2);
-      assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+      assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
       assert.strictEqual((await checks("customer")).length, 2);
     } finally {
       Events.prototype.linksChecked = real;
@@ -572,8 +572,8 @@ describe("kit: LinkCheck answers", () => {
   it("leaves the links stale, unused, when the check fails", async () => {
     const { connection, invoice } = await checking();
     await refuseCheck((await checks("invoice"))[0]);
-    assert.strictEqual((await connection.staleLinks({ kind: "invoice" })).length, 1);
-    assert.strictEqual(await connection.qbIdFor(invoice, { kind: "invoice" }), null);
+    assert.strictEqual((await connection.staleLinks({ qbKind: "invoice" })).length, 1);
+    assert.strictEqual(await connection.qbIdFor(invoice, { qbKind: "invoice" }), null);
   });
 });
 
@@ -648,7 +648,7 @@ describe("kit: LinkCheck holds what's sent", () => {
       support.capture();
       answer({ status: 422, json: { errors: { code: "invalid", detail: "no" } } });
       await answerCheck((await checks("customer"))[0], [RIVERBEND]);
-      assert.strictEqual(await connection.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+      assert.strictEqual(await connection.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
       assert.match(loggedText(), /couldn't queue its next customer link check/);
 
       answerQueues();
@@ -679,8 +679,8 @@ describe("kit: LinkCheck kinds", () => {
 
     assert.deepStrictEqual(await checks("company"), []);
     assert.deepStrictEqual(await checks("payment"), []);
-    assert.deepStrictEqual(await connection.staleLinks({ kind: "company" }), []);
-    assert.strictEqual((await connection.missingLinks()).filter((l) => ["company", "payment"].includes(l.kind)).length, 2);
+    assert.deepStrictEqual(await connection.staleLinks({ qbKind: "company" }), []);
+    assert.strictEqual((await connection.missingLinks()).filter((l) => ["company", "payment"].includes(l.qbKind)).length, 2);
     assert.strictEqual(await connection.checkingLink(acme), false);
     assert.deepStrictEqual(calls, [
       ["linksChecked", "company", 0, [], [], [String(account.id)], 4],
@@ -706,11 +706,11 @@ describe("kit: LinkCheck kinds", () => {
     const { connection, invoice, riverbend } = await switched();
     const run = await makeRun(invoice, connection);
     const operation = new CreateInvoice(invoice, run);
-    assert.deepStrictEqual(await operation.quickbooksRef(riverbend, { kind: "customer", name: "Riverbend Electric" }), { full_name: "Riverbend Electric" });
+    assert.deepStrictEqual(await operation.quickbooksRef(riverbend, { qbKind: "customer", name: "Riverbend Electric" }), { full_name: "Riverbend Electric" });
 
     await link(connection, riverbend, "customer", "80000024-1760999990", { name: "Riverbend Electric" });
-    assert.deepStrictEqual(await operation.quickbooksRef(riverbend, { kind: "customer" }), { list_id: "80000024-1760999990" });
-    assert.strictEqual((await connection.staleLinks({ kind: "customer" })).length, 1);
+    assert.deepStrictEqual(await operation.quickbooksRef(riverbend, { qbKind: "customer" }), { list_id: "80000024-1760999990" });
+    assert.strictEqual((await connection.staleLinks({ qbKind: "customer" })).length, 1);
   });
 
   it("leaves another connection's links alone", async () => {
@@ -720,7 +720,7 @@ describe("kit: LinkCheck kinds", () => {
     answerQueues();
     await runEvent(connection, "connection.connected", { revision: 6 });
     await answerCheck((await checks("invoice"))[0], [], { warning: true });
-    assert.strictEqual(await other.qbIdFor(riverbend, { kind: "customer" }), "80000024-1760999990");
+    assert.strictEqual(await other.qbIdFor(riverbend, { qbKind: "customer" }), "80000024-1760999990");
     assert.deepStrictEqual(await other.staleLinks(), []);
     assert.deepStrictEqual(await other.missingLinks(), []);
   });
@@ -755,8 +755,8 @@ describe("kit: connection.company_file_changed", () => {
     const rows = await kit.settings().store.findQuickbooksRecords({ connectionId: connection.id });
     assert.deepStrictEqual(rows.map((r) => [r.qbId, r.editSequence]), [["1A-1760999990", "1760999990"]]);
     assert.strictEqual((await connection.staleLinks()).length, 1);
-    assert.strictEqual(await connection.qbIdFor(invoice, { kind: "invoice" }), null);
-    assert.strictEqual(await connection.findLinked("1A-1760999990", { kind: "invoice" }), null);
+    assert.strictEqual(await connection.qbIdFor(invoice, { qbKind: "invoice" }), null);
+    assert.strictEqual(await connection.findLinked("1A-1760999990", { qbKind: "invoice" }), null);
     assert.strictEqual(await connection.lastSyncedAt("sync_customer"), null);
     assert.deepStrictEqual(calls, [["companyFileChanged", connection.id, account.id, "pending"]]);
     assert.strictEqual(fake.received.length, 0);
@@ -766,7 +766,7 @@ describe("kit: connection.company_file_changed", () => {
     const { connection, other, invoice } = await linked();
     await runEvent(connection, "connection.company_file_changed");
     const fresh = await kit.Connection.get(other.id);
-    assert.strictEqual(await fresh.qbIdFor(invoice, { kind: "invoice" }), "2B-1760999990");
+    assert.strictEqual(await fresh.qbIdFor(invoice, { qbKind: "invoice" }), "2B-1760999990");
     assert.deepStrictEqual(await fresh.staleLinks(), []);
     assert.notStrictEqual(await fresh.lastSyncedAt("sync_customer"), null);
     assert.strictEqual(fresh.status, "connected");
@@ -778,7 +778,7 @@ describe("kit: connection.company_file_changed", () => {
     await link(connection, invoice, "invoice", "9Z-1761000500"); // learned on the new file
     await runEvent(connection, "connection.company_file_changed"); // the same delivery again
     await runEvent(connection, "connection.company_file_changed", { revision: 4, delivery_id: "late" });
-    assert.strictEqual(await connection.qbIdFor(invoice, { kind: "invoice" }), "9Z-1761000500");
+    assert.strictEqual(await connection.qbIdFor(invoice, { qbKind: "invoice" }), "9Z-1761000500");
     assert.deepStrictEqual(await connection.staleLinks(), []);
     assert.deepStrictEqual(calls.map((c) => c[0]), ["companyFileChanged"]);
   });
@@ -790,7 +790,7 @@ describe("kit: connection.company_file_changed", () => {
     let after = await runEvent(connection, "connection.company_file_changed"); // revision 5, came late
     assert.deepStrictEqual([after.status, after.revision, after.companyFileRevision], ["connected", 7, 5]);
     assert.strictEqual((await after.staleLinks()).length, 1);
-    assert.strictEqual(await after.qbIdFor(invoice, { kind: "invoice" }), null);
+    assert.strictEqual(await after.qbIdFor(invoice, { qbKind: "invoice" }), null);
     assert.strictEqual(await after.lastSyncedAt("sync_customer"), null);
     assert.deepStrictEqual(calls.map((c) => c[0]), ["resumed", "companyFileChanged"]);
     assert.strictEqual(queued(INVOICES).length, 1);
@@ -822,7 +822,7 @@ describe("kit: connection.company_file_changed", () => {
     const event = require("../index.js").parse(vectorBody("connection.company_file_changed"));
     const events = new kit.ConnectionEvents(connection);
     await events.companyFileChanged(event);
-    await events.linksChecked({ kind: "invoice", found: 3, relinked: [], review: [{}], missing: [1], staleLeft: 0 });
+    await events.linksChecked({ qbKind: "invoice", found: 3, relinked: [], review: [{}], missing: [1], staleLeft: 0 });
     assert.match(loggedText(), new RegExp(`connection ${connection.id}: connection.company_file_changed \\(revision 5\\)`));
     assert.match(loggedText(), /invoice links checked on its company file: 3 found \(1 to review\), 1 missing, 0 still to check/);
   });
