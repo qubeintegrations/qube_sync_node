@@ -788,12 +788,14 @@ export declare class SyncStatus {
   readonly error: unknown;
   /** Failed or cancelled, and not linked: starting again makes sense. */
   readonly retry: boolean;
+  /** Whether the record's page offers its start button: not_sent, done, or retry unless the start was refused as realtime_required. */
+  readonly offerStart: boolean;
   /** Sending, with a start QuBe Sync hasn't confirmed for a minute. */
   readonly unconfirmed: boolean;
   /** In a sentence for a person ("In QuickBooks", or the run's summaryText), or null when not_sent. */
   readonly summaryText: string | null;
   toString(): SyncStatusName;
-  toJSON(): { status: SyncStatusName; qbId: string | null; error: unknown; retry: boolean; unconfirmed: boolean; summaryText: string | null };
+  toJSON(): { status: SyncStatusName; qbId: string | null; error: unknown; retry: boolean; offerStart: boolean; unconfirmed: boolean; summaryText: string | null };
 }
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Added
+
+- `SyncStatus#offerStart` (and in its `toJSON`): whether a record's page offers its start button.
+  True for `not_sent` and `done`, and for `failed` / `cancelled` with no link unless the start was
+  refused as `realtime_required`; never while `sending`, `needs_answer` or `in_quickbooks`. Tested
+  against the shared `test/fixtures/start_offer_vectors.json`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Changed

@@ -1656,6 +1656,7 @@ status.status;       // "not_sent", "sending", "needs_answer", "in_quickbooks", 
 status.qbId;         // its QuickBooks id on this connection, when it's linked
 status.error;        // a failed run's error, else null
 status.retry;        // whether starting it again makes sense
+status.offerStart;   // whether the record's page offers its start button
 status.unconfirmed;  // a start QuBe Sync hasn't confirmed for a minute
 status.summaryText;  // "In QuickBooks", or the run's summaryText; null when not sent
 status.run;          // the latest run (a Run), or null
@@ -1678,6 +1679,20 @@ word wins, in this order:
 `retry` is true after a failure or a cancellation, unless the record is in QuickBooks on this
 connection anyway (an add sent again would add it twice). While a run is going, a start returns
 that run.
+
+`offerStart` says whether the record's page shows its start button: after `not_sent` or `done`, and
+when `retry` is true, except after a start refused as `realtime_required` (`renderRunStatus` shows
+its own "Try sending again" then). Never while `sending`, `needs_answer` or `in_quickbooks`:
+
+```js
+const csrfToken = req.csrfToken();
+if (status.offerStart) {
+  html += `<form method="post" action="/invoices/${invoice.id}/send">` +
+    `<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">` +
+    `<button>Send to QuickBooks</button></form>`;
+}
+html += renderRunStatus(status, { csrfToken });
+```
 
 For list pages and filters, a connection writes the SQL condition, one `EXISTS` on the kit's tables
 (by its indexes) per row of your table, comparing your primary key as text:
