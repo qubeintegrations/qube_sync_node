@@ -1579,7 +1579,7 @@ describe("kit: sync status", () => {
     reset();
     const { connection, invoice } = await unsent();
     const found = await status(connection, invoice);
-    assert.deepStrictEqual(found.toJSON(), { status: "not_sent", qbId: null, error: null, retry: false, unconfirmed: false, summaryText: null });
+    assert.deepStrictEqual(found.toJSON(), { status: "not_sent", qbId: null, error: null, retry: false, offerStart: true, unconfirmed: false, summaryText: null });
     await assert.rejects(connection.syncStatus(invoice, "nope"), /no operation has the slug "nope"/);
   });
 
@@ -1630,6 +1630,26 @@ describe("kit: sync status", () => {
     assert.deepStrictEqual([found.status, found.qbId, found.summaryText], ["in_quickbooks", "T1", "Added to QuickBooks"]);
     assert.strictEqual(String(found), "in_quickbooks");
   });
+
+  // The shared table every library runs (start_offer_vectors.json), built from real rows.
+  const RUN_STATE = { sending: "running", needs_answer: "awaiting_input", done: "completed", failed: "failed", cancelled: "cancelled" };
+  for (const vector of require("./fixtures/start_offer_vectors.json").cases) {
+    it(`offerStart: ${vector.name}`, async () => {
+      reset();
+      const { connection, invoice } = await unsent();
+      if (vector.linked) {
+        await connection.link(invoice, { qbKind: "invoice", qbId: "T1" });
+        await tick();
+      }
+      const state = vector.realtime_required ? "realtime_required" : RUN_STATE[vector.status];
+      if (state) {
+        const ended = ["completed", "failed", "cancelled"].includes(state) ? { endedAt: new Date() } : {};
+        await makeRun(invoice, connection, { state, ...ended });
+      }
+      const found = await status(connection, invoice);
+      assert.deepStrictEqual([found.status, found.offerStart, found.toJSON().offerStart], [vector.status, vector.offer_start, vector.offer_start]);
+    });
+  }
 
   it("is per connection, and latest reads it on the latest run's connection", async () => {
     reset();

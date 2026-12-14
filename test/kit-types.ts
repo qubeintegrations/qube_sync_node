@@ -252,6 +252,7 @@ app.get("/invoices/:id", async (req, res) => {
   const name: SyncStatusName = sync.status;
   const qbId: string | null = sync.qbId;
   const retry: boolean = sync.retry || sync.unconfirmed;
+  const offerStart: boolean = sync.offerStart && sync.toJSON().offerStart;
   const latest = await SyncStatus.latest(invoice, "create_invoice");
   const stuck: boolean = latest.run !== null && latest.run.looksStuck();
   const reused: boolean = (await CreateInvoice.start(invoice, connection)).reused;

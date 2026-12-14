@@ -46,6 +46,8 @@ class SyncStatus {
     this.unconfirmed = status === "sending" && Boolean(run) && run.unconfirmed(now);
     // Starting again makes sense only when nothing in QuickBooks stands for the record.
     this.retry = (status === "failed" || status === "cancelled") && !link;
+    // Whether the page offers its start button; a realtime_required refusal has its own Try again.
+    this.offerStart = status === "not_sent" || status === "done" || (this.retry && !(run && run.realtimeRequired()));
     this.summaryText = summaryOf(status, run, now);
   }
 
@@ -54,8 +56,8 @@ class SyncStatus {
   }
 
   toJSON() {
-    const { status, qbId, error, retry, unconfirmed, summaryText } = this;
-    return { status, qbId, error, retry, unconfirmed, summaryText };
+    const { status, qbId, error, retry, offerStart, unconfirmed, summaryText } = this;
+    return { status, qbId, error, retry, offerStart, unconfirmed, summaryText };
   }
 }
 
