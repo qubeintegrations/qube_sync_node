@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
 ### Added
 
 - `SyncStatus#offerStart` (and in its `toJSON`): whether a record's page offers its start button.
